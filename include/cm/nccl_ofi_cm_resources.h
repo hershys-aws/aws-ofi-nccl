@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright (c) 2025-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #ifndef NCCL_OFI_CM_RESOURCES_H_
@@ -90,7 +90,8 @@ public:
 	fi_addr_t av_insert_address(const void *address);
 
 	/**
-	 * Post a send to the endpoint, with given parameters
+	 * Post a send with the flags FI_COMPLETION | FI_TRANSMIT_COMPLETE. The
+	 * completion comes after delivery to the peer endpoint (fi_cq(3)).
 	 *
 	 * @param req: used for the context of the operation
 	 */
