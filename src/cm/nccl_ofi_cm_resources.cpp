@@ -277,10 +277,21 @@ int endpoint::send(nccl_ofi_cm_conn_msg &conn_msg, size_t size, mr_handle_t &mr_
 {
 	void *desc = fi_mr_desc(mr_handle.mr.get());
 
-	ssize_t ret = fi_send(ofi_ep.get(), &conn_msg, size, desc,
-			      dest_addr, &req.ctx.ofi_ctx);
+	struct iovec iov = {};
+	iov.iov_base = &conn_msg;
+	iov.iov_len = size;
+
+	struct fi_msg msg = {};
+	msg.msg_iov = &iov;
+	msg.desc = &desc;
+	msg.iov_count = 1;
+	msg.addr = dest_addr;
+	msg.context = &req.ctx.ofi_ctx;
+
+	/* fi_cq(3): FI_TRANSMIT_COMPLETE completes after delivery to the peer endpoint */
+	ssize_t ret = fi_sendmsg(ofi_ep.get(), &msg, FI_COMPLETION | FI_TRANSMIT_COMPLETE);
 	if (ret != 0 && ret != -FI_EAGAIN) {
-		NCCL_OFI_WARN("Error in call to fi_send. RC: %zd, Error: %s",
+		NCCL_OFI_WARN("Error in call to fi_sendmsg. RC: %zd, Error: %s",
 				ret, fi_strerror(-ret));
 		return static_cast<int>(ret);
 	}
