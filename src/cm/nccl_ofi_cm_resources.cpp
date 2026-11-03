@@ -7,7 +7,6 @@
 #include "cm/nccl_ofi_cm_resources.h"
 
 #include "nccl_ofi_ofiutils.h"
-#include "nccl_ofi_param.h"
 
 using namespace nccl_ofi_cm;
 
@@ -83,111 +82,15 @@ conn_msg_buffer_manager::~conn_msg_buffer_manager()
 }
 
 
-nccl_ofi_freelist::fl_entry &conn_msg_buffer_manager::allocate_conn_msg()
+msg_ptr conn_msg_buffer_manager::get()
 {
-	return *(buff_fl->entry_alloc());
-}
-
-
-void conn_msg_buffer_manager::free_conn_msg(nccl_ofi_freelist::fl_entry &conn_msg)
-{
-	buff_fl->entry_free(&conn_msg);
-}
-
-
-void pending_requests_queue::add_req(nccl_ofi_cm_req &req)
-{
-	pending_reqs.push_back(&req);
-}
-
-
-int pending_requests_queue::process_pending_reqs()
-{
-	for (auto it = pending_reqs.begin(); it != pending_reqs.end(); ) {
-		nccl_ofi_cm_req &req = *(*it);
-
-		int ret = req.progress();
-		if (ret == -FI_EAGAIN) {
-			/* Leave req in the queue for next try */
-			break;
-		} else if (ret == 0) {
-			it = pending_reqs.erase(it);
-		} else {
-			return ret;
-		}
+	nccl_ofi_freelist::fl_entry *entry = buff_fl->entry_alloc();
+	if (entry == nullptr) {
+		throw std::bad_alloc();
 	}
-
-	return 0;
+	return msg_ptr(entry, msg_deleter{this});
 }
 
-
-cm_resources::cm_resources(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep_arg,
-			   size_t _conn_msg_data_size) :
-	ep(domain, ep_arg),
-	conn_msg_data_size(_conn_msg_data_size),
-	buff_mgr(ep, get_conn_msg_size()),
-	callback_map(),
-	pending_reqs_queue(),
-	next_connector_id(0),
-	rx_reqs()
-{
-	const size_t num_rx_reqs = ofi_nccl_cm_num_rx_buffers();
-
-	if (num_rx_reqs < 1) {
-		NCCL_OFI_WARN("Invalid value for OFI_NCCL_CM_NUM_RX_BUFFERS: %zu", num_rx_reqs);
-		throw std::runtime_error("Invalid value for OFI_NCCL_CM_NUM_RX_BUFFERS");
-	}
-
-	rx_reqs.reserve(num_rx_reqs);
-	for (size_t i = 0; i < num_rx_reqs; ++i) {
-		rx_reqs.push_back(new nccl_ofi_cm_rx_req(*this));
-		int ret = rx_reqs[i]->progress();
-		if (ret == -FI_EAGAIN) {
-			pending_reqs_queue.add_req(*(rx_reqs[i]));
-		} else if (ret != 0) {
-			throw std::runtime_error("Failed to post rx buffer");
-		}
-	}
-}
-
-cm_resources::~cm_resources()
-{
-	/* Libfabric imposes two key cleanup constraints:
-	 *
-	 * 1. Memory registrations (MRs) associated with an endpoint must be closed
-	 *    before the endpoint itself.
-	 *
-	 * 2. Memory buffers used with Libfabric transmission interfaces must not be
-	 *    released, deregistered, or reused until either a completion event is
-	 *    received or fi_close() on the endpoint returns. For receive buffers,
-	 *    this typically requires cancellation support, which not all providers
-	 *    implement.
-	 *
-	 * For non-FI_MR_ENDPOINT providers:
-	 *   We close the endpoint here before buffer cleanup. The first constraint
-	 *   does not apply (MRs are not bound to the endpoint), and closing the
-	 *   endpoint satisfies the second constraint.
-	 *
-	 * For FI_MR_ENDPOINT providers:
-	 *   We skip closing the endpoint here, as there are MRs still associated
-	 *   with this endpoint. The remaining cleanup code is not entirely correct,
-	 *   as the MR cleanup that happens as part of buffer class destruction only
-	 *   obeys the first rule, and not the second. To properly support
-	 *   FI_MR_ENDPOINT, the buffers also need to be cancelled, but this code
-	 *   appears to work with CXI, so is a reasonable first step.
-	 */
-	if (!endpoint_mr) {
-		ep.close_ofi_ep();
-	}
-
-	/* Free all requests. (A unique_ptr would be better here so these can be freed
-	   automatically) */
-	for (auto &req : rx_reqs) {
-		delete req;
-		req = nullptr;
-	}
-	rx_reqs.clear();
-}
 
 #define MR_KEY_INIT_VALUE FI_KEY_NOTAVAIL
 
@@ -273,7 +176,7 @@ error:
 }
 
 int endpoint::send(nccl_ofi_cm_conn_msg &conn_msg, size_t size, mr_handle_t &mr_handle,
-		   fi_addr_t dest_addr, nccl_ofi_cm_req &req)
+		   fi_addr_t dest_addr, nccl_net_ofi_context &ctx)
 {
 	void *desc = fi_mr_desc(mr_handle.mr.get());
 
@@ -286,7 +189,7 @@ int endpoint::send(nccl_ofi_cm_conn_msg &conn_msg, size_t size, mr_handle_t &mr_
 	msg.desc = &desc;
 	msg.iov_count = 1;
 	msg.addr = dest_addr;
-	msg.context = &req.ctx.ofi_ctx;
+	msg.context = &ctx.ofi_ctx;
 
 	/* fi_cq(3): FI_TRANSMIT_COMPLETE completes after delivery to the peer endpoint */
 	ssize_t ret = fi_sendmsg(ofi_ep.get(), &msg, FI_COMPLETION | FI_TRANSMIT_COMPLETE);
@@ -300,12 +203,12 @@ int endpoint::send(nccl_ofi_cm_conn_msg &conn_msg, size_t size, mr_handle_t &mr_
 }
 
 int endpoint::recv(nccl_ofi_cm_conn_msg &conn_msg, size_t size, mr_handle_t &mr_handle,
-		   nccl_ofi_cm_req &req)
+		   nccl_net_ofi_context &ctx)
 {
 	void *desc = fi_mr_desc(mr_handle.mr.get());
 
 	ssize_t ret = fi_recv(ofi_ep.get(), &conn_msg, size, desc,
-			      FI_ADDR_UNSPEC, &req.ctx.ofi_ctx);
+			      FI_ADDR_UNSPEC, &ctx.ofi_ctx);
 	if (ret != 0 && ret != -FI_EAGAIN) {
 		NCCL_OFI_WARN("Error posting rx buffer. RC: %zd, Error: %s",
 			      ret, fi_strerror(-ret));

@@ -1,11 +1,11 @@
 #
-# Copyright (c) 2023-2025 Amazon.com, Inc. or its affiliates. All rights reserved.
+# Copyright (c) 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
 #
 # See LICENSE.txt for license information
 #
 
 noinst_HEADERS = \
-	cm/nccl_ofi_cm_reqs.h \
+	cm/internal.h \
 	cm/nccl_ofi_cm_resources.h \
 	cm/nccl_ofi_cm_types.h \
 	cm/nccl_ofi_cm.h \

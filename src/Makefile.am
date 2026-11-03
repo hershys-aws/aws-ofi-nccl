@@ -12,7 +12,6 @@ AM_CPPFLAGS += -DXML_DIR=\"${pkgdatadir}/xml\"
 sources = \
 	cm/nccl_ofi_cm.cpp \
 	cm/nccl_ofi_cm_resources.cpp \
-	cm/nccl_ofi_cm_reqs.cpp \
 	nccl_ofi_api.cpp \
 	nccl_ofi_assert.cpp \
 	nccl_ofi_compat.cpp \
