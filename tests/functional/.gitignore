@@ -2,6 +2,7 @@ inflight_close
 nccl_connection
 nccl_message_transfer
 reuse_listen_comm
+close_after_accept
 ring
 rma
 rma_duplicate_mr
