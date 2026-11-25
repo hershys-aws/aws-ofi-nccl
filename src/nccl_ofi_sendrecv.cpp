@@ -2033,6 +2033,15 @@ int nccl_net_ofi_sendrecv_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 
 nccl_net_ofi_sendrecv_ep_t::~nccl_net_ofi_sendrecv_ep_t()
 {
+	/* Wait for the posted connect responses, under auto and manual progress. Run
+	 * this before the CM closes. An aborted endpoint has no ofi_ep to poll. */
+	if (this->cm != nullptr && this->ep_active) {
+		this->cm->drain([this]() noexcept {
+			std::lock_guard eplock(this->ep_lock);
+			return sendrecv_cq_process(*this);
+		});
+	}
+
 	if (this->cm) {
 		delete this->cm;
 		this->cm = nullptr;

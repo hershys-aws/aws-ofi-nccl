@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright (c) 2020-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #ifndef NCCL_OFI_PARAM_H_
@@ -357,6 +357,10 @@ OFI_NCCL_PARAM(bool, skip_nics_without_accel,
  * complete more quickly, especially with large numbers of ranks.
  */
 OFI_NCCL_PARAM(unsigned long int, cm_num_rx_buffers, "CM_NUM_RX_BUFFERS", 32);
+
+/* Maximum wait, in milliseconds, of an endpoint destructor for its posted connect
+   responses, under auto and manual progress. A dead peer can make it wait this long. */
+OFI_NCCL_PARAM(unsigned long int, cm_drain_timeout_ms, "CM_DRAIN_TIMEOUT_MS", 3000);
 
 /*
  * Progress mode requested.  Valid options are AUTO, MANUAL,

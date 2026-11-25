@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include "nccl_ofi.h"
 #include "nccl_ofi_log.h"
@@ -432,6 +434,54 @@ void manager_state::retry_recvs()
 		if (!buf.posted) {
 			post_recv(buf);
 		}
+	}
+}
+
+/* ---- Drain. The endpoint destructor calls manager::drain() before ~manager. ---- */
+
+bool manager_state::response_in_flight()
+{
+	/* The drain exists for the RESPONSE. A comm on the accept side can exist while
+	   its RESPONSE is still posted. The peer waits for that RESPONSE. A comm on the
+	   connect side exists only after its CONNECT completed. So a CONNECT still posted
+	   at teardown belongs to a connect() that NCCL did not finish. The drain does not
+	   wait for it. */
+	std::lock_guard guard(lock);
+	return std::ranges::any_of(handshakes, [](const auto &entry) {
+		return entry.second.acceptor && entry.second.send == send_state::posted;
+	});
+}
+
+void manager::drain(void *ctx, int (*poll)(void *) noexcept) noexcept
+{
+	using namespace std::chrono_literals;
+	using clock = std::chrono::steady_clock;
+	using std::chrono::milliseconds;
+
+	const unsigned long timeout_ms = ofi_nccl_cm_drain_timeout_ms();
+	const auto start = clock::now();
+	bool warned = false;
+	for (auto wait = 10us; state->response_in_flight();) {
+		/* A failed poll does not end the drain. The response completion can
+		   be in the same CQ batch as an error for a closed comm. */
+		int poll_ret = poll(ctx);
+		if (poll_ret < 0 && !warned) {
+			NCCL_OFI_WARN("CM: CQ poll failed during drain (%d), still waiting", poll_ret);
+			warned = true;
+		}
+		/* The elapsed time is never negative, so the cast cannot wrap. The
+		   compare is in ms, so a large timeout_ms cannot overflow. */
+		const auto elapsed = std::chrono::duration_cast<milliseconds>(clock::now() - start);
+		if (static_cast<unsigned long>(elapsed.count()) >= timeout_ms) {
+			NCCL_OFI_WARN("CM: drain time used up, a connect response can be lost");
+			return;
+		}
+		if (poll_ret > 0) {
+			wait = 10us;
+			continue;
+		}
+		std::this_thread::sleep_for(wait);
+		wait = std::min(wait * 2, decltype(wait)(1000us));
 	}
 }
 

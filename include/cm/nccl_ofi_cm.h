@@ -201,7 +201,8 @@ public:
 	/**
 	 * @brief	Close the CM endpoint and free all CM state
 	 *
-	 * Reset or destroy every handle before the destructor runs.
+	 * Call drain() first when a RESPONSE can still be posted. Reset or destroy every
+	 * handle before the destructor runs.
 	 */
 	~manager();
 
@@ -229,7 +230,33 @@ public:
 	int connect(const nccl_net_ofi_conn_handle &peer, std::span<const std::byte> data,
 		    connection &out) noexcept;
 
+	/**
+	 * @brief	Wait for the posted connect responses
+	 *
+	 * With auto progress, accept() returns a comm as soon as the RESPONSE is posted.
+	 * The last comm close can then destroy the endpoint. fi_close() can discard the
+	 * posted RESPONSE. The peer then waits in connect() forever. The drain polls the
+	 * CQ until no RESPONSE is posted, or until OFI_NCCL_CM_DRAIN_TIMEOUT_MS passes.
+	 * It sleeps between polls. It does not hold the CM lock while it polls. Call it
+	 * from the endpoint destructor, before ~manager. It works with auto progress. It
+	 * also works with manual progress.
+	 *
+	 * @param	progress: a noexcept callable that polls the CQ once. A negative
+	 *		return is an error. It does not end the drain. A positive return
+	 *		resets the sleep to its minimum.
+	 */
+	template <typename F>
+	void drain(F progress) noexcept
+	{
+		drain(&progress, [](void *p) noexcept -> int {
+			return (*static_cast<F *>(p))();
+		});
+	}
+
 private:
+	/* The drain loop. poll(ctx) is the progress callable. */
+	void drain(void *ctx, int (*poll)(void *) noexcept) noexcept;
+
 	/* Private CM state (cm/internal.h). The pointer keeps the CM types out of the
 	   transport headers. */
 	std::unique_ptr<manager_state> state;

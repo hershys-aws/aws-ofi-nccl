@@ -55,7 +55,14 @@
    run under the transport's ep_lock. Then they take lock. The transport releases some
    handles without ep_lock, for example in the deferred comm close of rdma. So the CM
    needs its own lock. The CM never takes ep_lock. It never calls the transport while it
-   holds lock. So the order ep_lock -> lock cannot invert. */
+   holds lock. So the order ep_lock -> lock cannot invert.
+
+   Teardown. The endpoint destructor calls manager::drain() before it destroys the CM.
+   An aborted endpoint skips the drain. The drain polls the CQ until no RESPONSE is
+   posted, or until OFI_NCCL_CM_DRAIN_TIMEOUT_MS passes. It does not hold lock while it
+   polls. Then ~manager_state runs. It closes the CM endpoint, except with
+   FI_MR_ENDPOINT (see its comment). The container destructors return the buffers to
+   buff_mgr. */
 
 namespace nccl_ofi_cm {
 
@@ -169,6 +176,7 @@ public:
 	void release(handshake &hs);
 	void release(listen_state &ls);
 	nccl_net_ofi_conn_handle get_handle(const listen_state &ls);
+	bool response_in_flight();
 
 	/* CQ handlers. */
 	void on_send_done(handshake &hs, int err);
