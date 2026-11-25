@@ -114,6 +114,7 @@ public:
 	void release(handshake &hs);
 	void release(listen_state &ls);
 	nccl_net_ofi_conn_handle get_handle(const listen_state &ls);
+	bool response_in_flight();
 
 	/* CQ handlers */
 	void on_send_done(handshake &hs, int err);

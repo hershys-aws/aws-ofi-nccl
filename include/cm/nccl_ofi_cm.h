@@ -128,7 +128,20 @@ public:
 	int connect(const nccl_net_ofi_conn_handle &peer, std::span<const std::byte> data,
 		    connection &out) noexcept;
 
+	/* Poll until no connect response is posted, or until OFI_NCCL_CM_DRAIN_TIMEOUT_MS
+	   expires. Runs under auto and manual progress. Sleeps between polls. */
+	template <typename F>
+	void drain(F progress) noexcept
+	{
+		drain(&progress, [](void *p) noexcept -> int {
+			return (*static_cast<F *>(p))();
+		});
+	}
+
 private:
+	/* The drain loop. poll(ctx) is the progress callable. */
+	void drain(void *ctx, int (*poll)(void *) noexcept) noexcept;
+
 	std::unique_ptr<manager_state> state;
 };
 

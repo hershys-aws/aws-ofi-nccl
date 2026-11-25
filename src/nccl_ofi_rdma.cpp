@@ -6593,6 +6593,15 @@ int nccl_net_ofi_rdma_ep_t::init_rail_ofi_resources(nccl_net_ofi_rdma_device_t *
 
 nccl_net_ofi_rdma_ep_t::~nccl_net_ofi_rdma_ep_t()
 {
+	/* Wait for the posted connect responses, under auto and manual progress. Run
+	 * this before the CM and the rails close. An aborted endpoint has no rails to poll. */
+	if (this->cm != nullptr && this->ep_active) {
+		this->cm->drain([this]() noexcept {
+			std::lock_guard eplock(this->ep_lock);
+			return this->ofi_process_cq();
+		});
+	}
+
 	/* The connection manager is created last in the constructor, so a
 	 * constructor that throws never leaves it allocated. Clean it up
 	 * here. */
