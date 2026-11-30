@@ -4,6 +4,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <stdexcept>
 
@@ -132,8 +133,9 @@
 static std::deque<nccl_net_ofi_rdma_send_comm*> *s_comm_cleanup_list = NULL;
 static std::deque<nccl_net_ofi_rdma_recv_comm*> *r_comm_cleanup_list = NULL;
 static pthread_mutex_t comm_cleanup_list_lock = PTHREAD_MUTEX_INITIALIZER;
-/* Number of open (not finalizing) send and recv comms */
-static int num_open_comms = 0;
+/* Number of open (not finalizing) send and recv comms. Atomic, so that
+ * connect() and accept() can increment it without comm_cleanup_list_lock. */
+static std::atomic<int> num_open_comms = 0;
 
 /* Maximum size of inline RMA write operations */
 static size_t max_write_inline_size = 0;
@@ -5243,9 +5245,7 @@ int nccl_net_ofi_rdma_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm)
 		ret = -EINVAL;
 	}
 
-	nccl_net_ofi_mutex_lock(&comm_cleanup_list_lock);
 	++num_open_comms;
-	nccl_net_ofi_mutex_unlock(&comm_cleanup_list_lock);
 
 	/* Reset stage for the next accept() */
 	this->stage = { };
@@ -6405,9 +6405,7 @@ int nccl_net_ofi_rdma_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 	delete s_comm->connector;
 	s_comm->connector = nullptr;
 
-	nccl_net_ofi_mutex_lock(&comm_cleanup_list_lock);
 	++num_open_comms;
-	nccl_net_ofi_mutex_unlock(&comm_cleanup_list_lock);
 
 	comm_state->stage = COMM_CONNECTED;
 
