@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2024 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright (c) 2018-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  * Copyright (c) 2015-2018, NVIDIA CORPORATION. All rights reserved.
  */
 
@@ -786,11 +786,15 @@ int nccl_net_ofi_device_t::release_all_domain_and_ep()
 
 void nccl_net_ofi_domain_t::remove_ep_from_map(nccl_net_ofi_ep_t *ep)
 {
+	/* Compare owners instead of calling lock(). A lock() that makes the last
+	 * reference to another endpoint runs its destructor here, under domain_lock. */
+	const auto target = ep->weak_from_this();
 	for (auto it = this->ep_table.begin(); it != this->ep_table.end();) {
-		auto ep_ptr = it->second.lock();
+		const auto &entry = it->second;
+		bool is_target = !entry.owner_before(target) && !target.owner_before(entry);
 		/* Erase if this is the target ep, or if the
 		 * weak_ptr has expired (opportunistic cleanup). */
-		if (ep_ptr.get() == ep || ep_ptr == nullptr) {
+		if (is_target || entry.expired()) {
 			it = this->ep_table.erase(it);
 		} else {
 			++it;
