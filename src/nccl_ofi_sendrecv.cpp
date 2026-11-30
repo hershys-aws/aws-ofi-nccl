@@ -235,6 +235,9 @@ static inline int sendrecv_process_completions(nccl_net_ofi_sendrecv_ep_t &ep,
 					       size_t num_cqes) REQUIRES(ep.ep_lock)
 {
 	int ret = 0;
+	/* The entries are already out of the CQ. Continue after a handler
+	   error. Return the first error after the loop. */
+	int first_ret = 0;
 
 	for (size_t comp_idx = 0; comp_idx < num_cqes; comp_idx++) {
 		struct fi_context2 *op_ctx =
@@ -252,11 +255,13 @@ static inline int sendrecv_process_completions(nccl_net_ofi_sendrecv_ep_t &ep,
 					   (&cq_entry[comp_idx]), 0);
 		if (ret != 0) {
 			NCCL_OFI_WARN("Context progress failed: %d", ret);
-			return ret;
+			if (first_ret == 0) {
+				first_ret = ret;
+			}
 		}
 	}
 
-	return 0;
+	return first_ret;
 }
 
 
