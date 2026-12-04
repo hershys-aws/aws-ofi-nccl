@@ -3,6 +3,7 @@ nccl_connection
 nccl_message_transfer
 reuse_listen_comm
 close_after_accept
+close_listen_during_handshake
 ring
 rma
 rma_duplicate_mr
