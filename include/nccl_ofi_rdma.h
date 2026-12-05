@@ -1197,7 +1197,7 @@ public:
 	int close() override;
 
 	/* Associated listener from connection manager */
-	nccl_ofi_cm_listener *listener;
+	nccl_ofi_cm::listener *listener;
 
 	/* Communicator created while accept routine is executed */
 	nccl_net_ofi_rdma_recv_comm *r_comm;
@@ -1815,15 +1815,15 @@ public:
 	/**
 	 * Associated connection manager
 	 *
-	 * TODO: make cm a direct member once nccl_ofi_connection_manager can
+	 * TODO: make cm a direct member once nccl_ofi_cm::manager can
 	 * safely be initialized in the endpoint constructor. Currently cm can't
 	 * be initialized in the endpoint constructor initializer list since it
 	 * expects the endpoint passed in as an argument to have already
 	 * initialized Libfabric and ID pool resources. As well, cm can't be
 	 * initialized at the end of the endpoint constructor since
-	 * nccl_ofi_connection_manager doesn't have a default constructor.
+	 * nccl_ofi_cm::manager doesn't have a default constructor.
 	 */
-	nccl_ofi_connection_manager *cm = nullptr;
+	nccl_ofi_cm::manager *cm = nullptr;
 
 	/* Message scheduler */
 	nccl_net_ofi_threshold_scheduler scheduler;

@@ -11,24 +11,24 @@
 
 #include "cm/nccl_ofi_cm.h"
 
-nccl_ofi_connection_manager::nccl_ofi_connection_manager
-	(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep, size_t conn_msg_data_size) :
-	resources(domain, ep, conn_msg_data_size)
+nccl_ofi_cm::manager::manager
+	(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep, size_t data_size) :
+	resources(domain, ep, data_size)
 {
 }
 
 
-nccl_ofi_cm_send_connector* nccl_ofi_connection_manager::connect
+nccl_ofi_cm_send_connector* nccl_ofi_cm::manager::connect
 	(nccl_net_ofi_conn_handle handle,
 	 const void *transport_connect_msg,
 	 size_t conn_msg_size)
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	return new nccl_ofi_cm_send_connector(resources, handle,
 					      transport_connect_msg, conn_msg_size);
 }
 
-nccl_ofi_cm_listener::nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &_resources) :
+nccl_ofi_cm::listener::listener(nccl_ofi_cm::manager_state &_resources) :
 	resources(_resources),
 	listener_id(resources.get_next_connector_id())
 {
@@ -53,9 +53,9 @@ nccl_ofi_cm_listener::nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &_resources
 	handle.comm_id = listener_id;
 }
 
-nccl_ofi_cm_listener::~nccl_ofi_cm_listener()
+nccl_ofi_cm::listener::~listener()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 
 	[[maybe_unused]] size_t n_removed =
 		resources.callback_map.erase(listener_id);
@@ -63,9 +63,9 @@ nccl_ofi_cm_listener::~nccl_ofi_cm_listener()
 }
 
 
-nccl_ofi_cm_receiver *nccl_ofi_cm_listener::accept()
+nccl_ofi_cm_receiver *nccl_ofi_cm::listener::accept()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	int ret = resources.pending_reqs_queue.process_pending_reqs();
 	if (ret != 0) {
 		throw new std::runtime_error("Failed to process pending reqs");
@@ -82,7 +82,7 @@ nccl_ofi_cm_receiver *nccl_ofi_cm_listener::accept()
 }
 
 
-nccl_ofi_cm_receiver::nccl_ofi_cm_receiver(nccl_ofi_cm::cm_resources &_resources,
+nccl_ofi_cm_receiver::nccl_ofi_cm_receiver(nccl_ofi_cm::manager_state &_resources,
 					   const nccl_ofi_cm_conn_msg &conn_msg) :
 	resources(_resources),
 	dest_addr(0),
@@ -100,7 +100,7 @@ nccl_ofi_cm_receiver::nccl_ofi_cm_receiver(nccl_ofi_cm::cm_resources &_resources
 
 void nccl_ofi_cm_receiver::set_conn_resp_msg_data(const void *data, size_t size)
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	/* Create the conn response message */
 	conn_resp_req = new nccl_ofi_cm::nccl_ofi_cm_send_conn_resp_req(resources, dest_addr,
 		[&] {
@@ -128,7 +128,7 @@ void nccl_ofi_cm_receiver::set_conn_resp_msg_data(const void *data, size_t size)
 
 int nccl_ofi_cm_receiver::test_ready()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	int ret = 0;
 
 	if (!conn_resp_msg_sent) {
@@ -162,7 +162,7 @@ int nccl_ofi_cm_receiver::test_ready()
 }
 
 
-nccl_ofi_cm_send_connector::nccl_ofi_cm_send_connector(nccl_ofi_cm::cm_resources &_resources,
+nccl_ofi_cm_send_connector::nccl_ofi_cm_send_connector(nccl_ofi_cm::manager_state &_resources,
 						       nccl_net_ofi_conn_handle handle,
 						       const void *transport_connect_msg,
 						       size_t conn_msg_size) :
@@ -219,7 +219,7 @@ nccl_ofi_cm_send_connector::nccl_ofi_cm_send_connector(nccl_ofi_cm::cm_resources
 
 nccl_ofi_cm_send_connector::~nccl_ofi_cm_send_connector()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 
 	[[maybe_unused]] size_t n_removed =
 		resources.callback_map.erase(send_connector_id);
@@ -229,7 +229,7 @@ nccl_ofi_cm_send_connector::~nccl_ofi_cm_send_connector()
 
 int nccl_ofi_cm_send_connector::test_ready()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	int ret = 0;
 
 	if (!conn_msg_sent) {
@@ -258,7 +258,7 @@ int nccl_ofi_cm_send_connector::test_ready()
 
 const std::pair<void *, size_t> nccl_ofi_cm_send_connector::get_conn_resp_msg_data()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	if (!conn_resp_msg_received) {
 		NCCL_OFI_WARN("Called get_conn_resp_msg on send_connector before connection complete");
 		return {nullptr, 0};
@@ -268,8 +268,8 @@ const std::pair<void *, size_t> nccl_ofi_cm_send_connector::get_conn_resp_msg_da
 }
 
 
-nccl_ofi_cm_listener* nccl_ofi_connection_manager::listen()
+nccl_ofi_cm::listener* nccl_ofi_cm::manager::listen()
 {
-	std::lock_guard lock(resources.cm_mutex);
-	return new nccl_ofi_cm_listener(resources);
+	std::lock_guard lock(resources.lock);
+	return new nccl_ofi_cm::listener(resources);
 }

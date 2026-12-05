@@ -65,10 +65,10 @@ private:
 	 * Construct a receiver. Transport should use listener::accept() instead
 	 * of this constructor.
 	 */
-	nccl_ofi_cm_receiver(nccl_ofi_cm::cm_resources &resources,
+	nccl_ofi_cm_receiver(nccl_ofi_cm::manager_state &resources,
 			     const nccl_ofi_cm_conn_msg &conn_msg);
 
-	nccl_ofi_cm::cm_resources &resources;
+	nccl_ofi_cm::manager_state &resources;
 	fi_addr_t dest_addr;
 	uint64_t sender_id;
 
@@ -80,14 +80,14 @@ private:
 	bool conn_resp_msg_delivered;
 
 	/* For constructor */
-	friend class nccl_ofi_cm_listener;
+	friend class nccl_ofi_cm::listener;
 };
 
 /**
  * A listener returned by connection_manager::listen(), used to accept incoming
  * connections from listen() and create a receiver info object
  */
-class nccl_ofi_cm_listener
+class nccl_ofi_cm::listener
 {
 public:
 	/**
@@ -114,7 +114,7 @@ public:
 	nccl_ofi_cm_receiver *accept();
 
 	/* Destructor, frees associated resources */
-	~nccl_ofi_cm_listener();
+	~listener();
 
 private:
 	/**
@@ -126,15 +126,15 @@ private:
 	 * @param cm:
 	 *      An instance of the connect manager for this domain
 	 */
-	nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &resources);
+	listener(nccl_ofi_cm::manager_state &resources);
 
-	nccl_ofi_cm::cm_resources &resources;
+	nccl_ofi_cm::manager_state &resources;
 	uint64_t listener_id;
 	nccl_net_ofi_conn_handle handle;
 	std::deque<nccl_ofi_cm_receiver *> ready_receiver_queue;
 
 	/* For constructor */
-	friend class nccl_ofi_connection_manager;
+	friend class nccl_ofi_cm::manager;
 };
 
 
@@ -184,13 +184,13 @@ private:
 	 * @param conn_msg_size:
 	 * 	size of connect message
 	 */
-	nccl_ofi_cm_send_connector(nccl_ofi_cm::cm_resources &resources,
+	nccl_ofi_cm_send_connector(nccl_ofi_cm::manager_state &resources,
 		nccl_net_ofi_conn_handle handle,
 		const void *conn_msg_data,
 		size_t conn_msg_size);
 
 	/* Resources reference */
-	nccl_ofi_cm::cm_resources &resources;
+	nccl_ofi_cm::manager_state &resources;
 
 	fi_addr_t dest_addr;
 
@@ -204,7 +204,7 @@ private:
 	uint64_t send_connector_id;
 
 	/* For constructor */
-	friend class nccl_ofi_connection_manager;
+	friend class nccl_ofi_cm::manager;
 };
 
 /**
@@ -217,7 +217,7 @@ private:
  * shared across all connections created using this connection manager instance.
  * The created endpoint will be bound to the caller-supplied completion queue.
  */
-class nccl_ofi_connection_manager
+class nccl_ofi_cm::manager
 {
 public:
 	/**
@@ -235,12 +235,12 @@ public:
 	 * @param ep:
 	 * 	plugin endpoint object holding the CQ required for CM
 	 *
-	 * @param conn_msg_data_size:
+	 * @param data_size:
 	 *      size of transport-specific part of connect and connect response
 	 *      messages
 	 */
-	nccl_ofi_connection_manager(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep,
-				    size_t conn_msg_data_size);
+	manager(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep,
+				    size_t data_size);
 
 	/**
 	 * Destructor. Finalizes CM endpoint and other state.
@@ -248,12 +248,12 @@ public:
 	 * Note: when the connection manager is destroyed, all associated
 	 * listeners and connectors are invalidated.
 	 */
-	~nccl_ofi_connection_manager() = default;
+	~manager() = default;
 
 	/**
 	 * Create a new listener to accept connections
 	 */
-	nccl_ofi_cm_listener* listen();
+	nccl_ofi_cm::listener* listen();
 
 	/**
 	 * Establish a new connection to the listener identified by handle
@@ -273,7 +273,7 @@ public:
 					    size_t conn_msg_size);
 
 private:
-	nccl_ofi_cm::cm_resources resources;
+	nccl_ofi_cm::manager_state resources;
 };
 
 

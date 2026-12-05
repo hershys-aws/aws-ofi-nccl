@@ -6776,7 +6776,7 @@ nccl_net_ofi_rdma_ep_t::nccl_net_ofi_rdma_ep_t(std::shared_ptr<nccl_net_ofi_rdma
 	}
 
 	/* Connection manager for this endpoint */
-	this->cm = new nccl_ofi_connection_manager
+	this->cm = new nccl_ofi_cm::manager
 		(*domain_arg, *this, sizeof(nccl_ofi_rdma_connection_info_t));
 }
 

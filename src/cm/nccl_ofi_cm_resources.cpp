@@ -121,14 +121,14 @@ int pending_requests_queue::process_pending_reqs()
 }
 
 
-cm_resources::cm_resources(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep_arg,
-			   size_t _conn_msg_data_size) :
+manager_state::manager_state(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep_arg,
+			   size_t _data_size) :
 	ep(domain, ep_arg),
-	conn_msg_data_size(_conn_msg_data_size),
-	buff_mgr(ep, get_conn_msg_size()),
+	data_size(_data_size),
+	buff_mgr(ep, msg_size()),
 	callback_map(),
 	pending_reqs_queue(),
-	next_connector_id(0),
+	next_id(0),
 	rx_reqs()
 {
 	const size_t num_rx_reqs = ofi_nccl_cm_num_rx_buffers();
@@ -140,7 +140,7 @@ cm_resources::cm_resources(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep_
 
 	rx_reqs.reserve(num_rx_reqs);
 	for (size_t i = 0; i < num_rx_reqs; ++i) {
-		rx_reqs.push_back(new nccl_ofi_cm_rx_req(*this));
+		rx_reqs.push_back(new recv_buffer(*this));
 		int ret = rx_reqs[i]->progress();
 		if (ret == -FI_EAGAIN) {
 			pending_reqs_queue.add_req(*(rx_reqs[i]));
@@ -150,7 +150,7 @@ cm_resources::cm_resources(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep_
 	}
 }
 
-cm_resources::~cm_resources()
+manager_state::~manager_state()
 {
 	/* Libfabric imposes two key cleanup constraints:
 	 *

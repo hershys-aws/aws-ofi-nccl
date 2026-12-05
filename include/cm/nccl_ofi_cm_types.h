@@ -11,16 +11,16 @@
 #include "nccl_ofi.h"
 
 /* Forward class declarations */
-class nccl_ofi_connection_manager;
 class nccl_ofi_cm_send_connector;
 class nccl_ofi_cm_receiver;
-class nccl_ofi_cm_listener;
 
 namespace nccl_ofi_cm
 {
 	class nccl_ofi_cm_req;
-	class nccl_ofi_cm_rx_req;
-	class cm_resources;
+	class recv_buffer;
+	class manager_state;
+	class listener;
+	class manager;
 }
 
 struct cm_ep_addr {

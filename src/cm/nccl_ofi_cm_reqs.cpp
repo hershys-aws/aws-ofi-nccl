@@ -57,27 +57,27 @@ int nccl_net_ofi_cm_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_ep
 
 
 
-nccl_ofi_cm_rx_req::nccl_ofi_cm_rx_req(cm_resources &_resources) :
+recv_buffer::recv_buffer(manager_state &_resources) :
 	resources(_resources),
 	rx_elem(resources.buff_mgr.allocate_conn_msg())
 { }
 
 
-nccl_ofi_cm_rx_req::~nccl_ofi_cm_rx_req()
+recv_buffer::~recv_buffer()
 {
 	resources.buff_mgr.free_conn_msg(rx_elem);
 }
 
-int nccl_ofi_cm_rx_req::progress()
+int recv_buffer::progress()
 {
 	auto conn_msg = static_cast<nccl_ofi_cm_conn_msg *>(rx_elem.ptr);
 	auto mr_handle = static_cast<endpoint::mr_handle_t *>(rx_elem.mr_handle);
-	memset(conn_msg, 0, resources.get_conn_msg_size());
-	return resources.ep.recv(*conn_msg, resources.get_conn_msg_size(), *mr_handle, *this);
+	memset(conn_msg, 0, resources.msg_size());
+	return resources.ep.recv(*conn_msg, resources.msg_size(), *mr_handle, *this);
 }
 
 
-nccl_ofi_cm_send_conn_req::nccl_ofi_cm_send_conn_req(cm_resources &_resources, fi_addr_t _dest_addr,
+nccl_ofi_cm_send_conn_req::nccl_ofi_cm_send_conn_req(manager_state &_resources, fi_addr_t _dest_addr,
 				std::function<void()> _done_callback) :
 	resources(_resources),
 	send_elem(resources.buff_mgr.allocate_conn_msg()),
@@ -98,13 +98,13 @@ int nccl_ofi_cm_send_conn_req::progress()
 {
 	auto conn_msg = static_cast<nccl_ofi_cm_conn_msg *>(send_elem.ptr);
 	auto mr_handle = static_cast<endpoint::mr_handle_t *>(send_elem.mr_handle);
-	return resources.ep.send(*conn_msg, resources.get_conn_msg_size(), *mr_handle,
+	return resources.ep.send(*conn_msg, resources.msg_size(), *mr_handle,
 				 dest_addr, *this);
 }
 
 int nccl_ofi_cm_send_conn_req::handle_completion()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	done_callback();
 	/* Free this request resources */
 	delete this;
@@ -112,7 +112,7 @@ int nccl_ofi_cm_send_conn_req::handle_completion()
 }
 
 nccl_ofi_cm_send_conn_resp_req::nccl_ofi_cm_send_conn_resp_req
-	(cm_resources &_resources, fi_addr_t _dest_addr,
+	(manager_state &_resources, fi_addr_t _dest_addr,
 	 std::function<void()> _done_callback) :
 
 	resources(_resources),
@@ -167,7 +167,7 @@ int nccl_ofi_cm_send_conn_resp_req::progress()
 {
 	auto conn_resp_msg = static_cast<nccl_ofi_cm_conn_msg *>(send_elem.ptr);
 	auto mr_handle = static_cast<endpoint::mr_handle_t *>(send_elem.mr_handle);
-	int ret = resources.ep.send(*conn_resp_msg, resources.get_conn_msg_size(), *mr_handle,
+	int ret = resources.ep.send(*conn_resp_msg, resources.msg_size(), *mr_handle,
 				 dest_addr, *this);
 
 	if (ret == 0 && complete_immediately) {
@@ -182,7 +182,7 @@ int nccl_ofi_cm_send_conn_resp_req::progress()
 
 int nccl_ofi_cm_send_conn_resp_req::handle_completion()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	/* If needed, report completion to the caller */
 	if (!complete_immediately) {
 		assert(done_callback);
@@ -194,9 +194,9 @@ int nccl_ofi_cm_send_conn_resp_req::handle_completion()
 }
 
 
-int nccl_ofi_cm_rx_req::handle_completion()
+int recv_buffer::handle_completion()
 {
-	std::lock_guard lock(resources.cm_mutex);
+	std::lock_guard lock(resources.lock);
 	nccl_ofi_cm_conn_msg *conn_msg = static_cast<nccl_ofi_cm_conn_msg *>(rx_elem.ptr);
 	auto result = resources.callback_map.find(conn_msg->remote_id);
 	if (result == resources.callback_map.end()) {

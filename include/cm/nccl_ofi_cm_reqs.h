@@ -61,24 +61,24 @@ protected:
 /**
  * Requests for rx buffers
  */
-class nccl_ofi_cm_rx_req : public nccl_ofi_cm_req
+class recv_buffer : public nccl_ofi_cm_req
 {
 public:
 	/**
 	 * Constructor. Allocates a rx buffer from buffer manager
 	 */
-	nccl_ofi_cm_rx_req(cm_resources &_resources);
+	recv_buffer(manager_state &_resources);
 
 	/**
 	 * Destructor. Frees the freelist elem.
 	 */
-	virtual ~nccl_ofi_cm_rx_req();
+	virtual ~recv_buffer();
 
 	virtual int handle_completion();
 	virtual int progress();
 
 private:
-	cm_resources &resources;
+	manager_state &resources;
 	nccl_ofi_freelist::fl_entry &rx_elem;
 };
 
@@ -96,7 +96,7 @@ public:
 	 * @param dest_addr: destination address of the connect message
 	 * @param done_callback: a callback when the request is complete
 	 */
-	nccl_ofi_cm_send_conn_req(cm_resources &resources, fi_addr_t dest_addr,
+	nccl_ofi_cm_send_conn_req(manager_state &resources, fi_addr_t dest_addr,
 				  std::function<void()> done_callback);
 
 	/**
@@ -123,7 +123,7 @@ public:
 	 */
 	virtual int progress();
 private:
-	cm_resources &resources;
+	manager_state &resources;
 	nccl_ofi_freelist::fl_entry &send_elem;
 	fi_addr_t dest_addr;
 	std::function<void()> done_callback;
@@ -142,7 +142,7 @@ public:
 	 * @param dest_addr: destination address of the connect message
 	 * @param done_callback: a callback when the request is complete
 	 */
-	nccl_ofi_cm_send_conn_resp_req(cm_resources &resources, fi_addr_t dest_addr,
+	nccl_ofi_cm_send_conn_resp_req(manager_state &resources, fi_addr_t dest_addr,
 				       std::function<void()> done_callback);
 
 	/**
@@ -170,7 +170,7 @@ public:
 	virtual int progress();
 
 private:
-	cm_resources &resources;
+	manager_state &resources;
 
 	/* Whether to report completion of this request to the receiver
 	   immediately. See more detailed comment in the constructor */

@@ -200,19 +200,19 @@ private:
  *
  * Most CM classes contain a reference to this class
  */
-class cm_resources
+class manager_state
 {
 public:
 	/* Mutex guarding all CM operations */
-	std::mutex cm_mutex;
+	std::mutex lock;
 
 	/* Endpoint for CM operations */
 	endpoint ep;
 
 private:
 	/* Size of the transport-specific data in the connect messages This must
-	   be initialized before get_conn_msg{_data}_size() is called. */
-	size_t conn_msg_data_size;
+	   be initialized before msg_size() or get_conn_msg_data_size() is called. */
+	size_t data_size;
 
 public:
 	/* Manages registered connect-message buffers */
@@ -246,39 +246,39 @@ public:
 	 * @param ep:
 	 * 	plugin endpoint object holding the CQ the CM endpoint will bound to
 	 *
-	 * @param conn_msg_data_size:
+	 * @param data_size:
 	 *      size of transport-specific part of connect and connect response
 	 *      messages
 	 */
-	cm_resources(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep,
-		     size_t conn_msg_data_size);
+	manager_state(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep,
+		     size_t data_size);
 
-	~cm_resources();
+	~manager_state();
 
 	/**
 	 * Return the next available connector ID. Used for listeners and
 	 * send_connectors.
 	 */
-	uint64_t get_next_connector_id() { return next_connector_id++; }
+	uint64_t get_next_connector_id() { return next_id++; }
 
 	/**
 	 * Size of the transport-specific data part of the connect (-response)
 	 * message
 	 */
-	size_t get_conn_msg_data_size() { return conn_msg_data_size; }
+	size_t get_conn_msg_data_size() { return data_size; }
 
 	/**
 	 * Size of the full connect message, including the CM part
 	 * (nccl_ofi_cm_conn_msg) and the transport-specific part (of size
-	 * conn_msg_data_size)
+	 * data_size)
 	 */
-	size_t get_conn_msg_size() { return sizeof(nccl_ofi_cm_conn_msg) + conn_msg_data_size; }
+	size_t msg_size() { return sizeof(nccl_ofi_cm_conn_msg) + data_size; }
 
 private:
-	uint64_t next_connector_id;
+	uint64_t next_id;
 
 	/* List of requests for CM rx buffers */
-	std::vector<nccl_ofi_cm_rx_req *> rx_reqs;
+	std::vector<recv_buffer *> rx_reqs;
 };
 
 }

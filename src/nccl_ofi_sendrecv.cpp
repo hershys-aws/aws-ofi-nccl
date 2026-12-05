@@ -2101,7 +2101,7 @@ nccl_net_ofi_sendrecv_ep_t::nccl_net_ofi_sendrecv_ep_t(
 	}
 	this->ofi_ep = std::move(ep_result.resource);
 
-	this->cm = new nccl_ofi_connection_manager(*domain_arg, *this,
+	this->cm = new nccl_ofi_cm::manager(*domain_arg, *this,
 						   sizeof(nccl_ofi_connection_info_t));
 }
 
