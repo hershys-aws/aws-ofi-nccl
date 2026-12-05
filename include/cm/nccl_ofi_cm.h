@@ -1,280 +1,240 @@
 /*
- * Copyright (c) 2025 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright (c) 2025-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #ifndef NCCL_OFI_CM_H_
 #define NCCL_OFI_CM_H_
 
-#include <rdma/fabric.h>
-
-#include <deque>
+#include <cstddef>
 #include <memory>
-#include <optional>
-#include <vector>
+#include <span>
+#include <utility>
 
 #include "nccl_ofi.h"
-
-#include "cm/nccl_ofi_cm_types.h"
-#include "cm/nccl_ofi_cm_resources.h"
 
 const static int CM_CONN_COMPLETE = 1;
 const static int CM_CONN_INCOMPLETE = 0;
 
+namespace nccl_ofi_cm {
+
+/* cm/internal.h defines them. The transport sees them only as incomplete
+   types. */
+class manager_state;
+class handshake;
+class listen_state;
+
 /**
- * An object returned from listener::accept() which represents a connection in
- * progress.
+ * @brief	Move-only handle to an object that the CM owns
+ *
+ * The handle does not own the object. The CM keeps the object alive while a handle
+ * refers to it. The destructor or reset() tells the CM that the transport no longer
+ * needs the object. The CM frees the object when nothing else needs it. A handle
+ * must not outlive its manager.
  */
-class nccl_ofi_cm_receiver
+template <typename T>
+class handle
 {
 public:
-	/**
-	 * Return transport-specific connect message data from sender, after
-	 * connection is established
-	 *
-	 * Note: Returns a pointer to memory owned by this object. The memory is
-	 * valid until this object is destroyed.
-	 */
-	const std::pair<void *, size_t> get_conn_msg_data()
+	handle() = default;
+
+	handle(handle &&other) noexcept : p(std::exchange(other.p, nullptr))
 	{
-		return {user_conn_msg_data.data(), user_conn_msg_data.size()};
+	}
+
+	handle &operator=(handle &&other) noexcept
+	{
+		if (this != &other) {
+			reset();
+			p = std::exchange(other.p, nullptr);
+		}
+		return *this;
+	}
+
+	handle(const handle &) = delete;
+	handle &operator=(const handle &) = delete;
+
+	~handle()
+	{
+		reset();
 	}
 
 	/**
-	 * Set transport-specific data to be sent in the connect response message
+	 * @brief	Release the object
 	 *
-	 * @param data: transport-provided buffer of size conn_msg_size
+	 * The CM frees a handshake when two conditions hold. No handle holds it. Its send
+	 * is not posted. The CM removes a listener at once. reset() on an empty handle
+	 * does nothing.
 	 */
-	void set_conn_resp_msg_data(const void *data, size_t size);
+	void reset() noexcept;
 
-	/**
-	 * Test whether the connection is complete. This will return 1
-	 * when the connect response message has been delivered and the
-	 * connection is ready to use
-	 *
-	 * @return:
-	 *      CM_CONN_COMPLETE (1): connection complete
-	 *      CM_CONN_INCOMPLETE (0): connection not yet complete (try again later)
-	 *      negative errno code: on network-related error
-	 */
-	int test_ready();
+	/** @return	true when this handle refers to an object. */
+	explicit operator bool() const
+	{
+		return p != nullptr;
+	}
 
-	~nccl_ofi_cm_receiver() = default;
+protected:
+	explicit handle(T *ptr) : p(ptr)
+	{
+	}
 
-private:
-	/**
-	 * Construct a receiver. Transport should use listener::accept() instead
-	 * of this constructor.
-	 */
-	nccl_ofi_cm_receiver(nccl_ofi_cm::manager_state &resources,
-			     const nccl_ofi_cm_conn_msg &conn_msg);
-
-	nccl_ofi_cm::manager_state &resources;
-	fi_addr_t dest_addr;
-	uint64_t sender_id;
-
-	std::vector<uint8_t> user_conn_msg_data;
-
-	nccl_ofi_cm::nccl_ofi_cm_send_conn_resp_req* conn_resp_req;
-
-	bool conn_resp_msg_sent;
-	bool conn_resp_msg_delivered;
-
-	/* For constructor */
-	friend class nccl_ofi_cm::listener;
+	/* The CM keeps *p alive until this handle releases it. */
+	T *p = nullptr;
 };
 
 /**
- * A listener returned by connection_manager::listen(), used to accept incoming
- * connections from listen() and create a receiver info object
- */
-class nccl_ofi_cm::listener
-{
-public:
-	/**
-	 * Obtain the handle associated with this listener
-	 *
-	 * The caller (transport) should return this handle back to NCCL (see
-	 * the handle argument to NCCL's listen/connect APIs) to be delivered
-	 * out-of-band to the remote (send side) node
-	 */
-	nccl_net_ofi_conn_handle get_handle() { return handle; }
-
-	/**
-	 * Accept an incoming connection from the send side to this listener
-	 * This returns a nccl_ofi_cm_receiver object that can be used to send
-	 * the connect response message to the sender.
-	 *
-	 * If no connection is ready, returns nullptr.
-	 *
-	 * See documentation above on nccl_ofi_cm_receiver
-	 * 
-	 * Note: the caller takes ownership of the memory associated with this
-	 * object and should release it by deleting the pointer.
-	 */
-	nccl_ofi_cm_receiver *accept();
-
-	/* Destructor, frees associated resources */
-	~listener();
-
-private:
-	/**
-	 * Construct a new cm listener object.
-	 *
-	 * (Note: transport should use connection_manager::connect() instead
-	 *  of constructing this object directly)
-	 *
-	 * @param cm:
-	 *      An instance of the connect manager for this domain
-	 */
-	listener(nccl_ofi_cm::manager_state &resources);
-
-	nccl_ofi_cm::manager_state &resources;
-	uint64_t listener_id;
-	nccl_net_ofi_conn_handle handle;
-	std::deque<nccl_ofi_cm_receiver *> ready_receiver_queue;
-
-	/* For constructor */
-	friend class nccl_ofi_cm::manager;
-};
-
-
-/**
- * A connector returned by connection_manager::connect(), used to connect
- * to a remote node (recv side) given a handle.
- */
-class nccl_ofi_cm_send_connector
-{
-public:
-	/**
-	 * Test whether the connection is complete. This will return 1 when the
-	 * connect message has been delivered and the connect response message
-	 * has been received.
-	 *
-	 * @return:
-	 *      CM_CONN_COMPLETE (1): connection complete
-	 *      CM_CONN_INCOMPLETE (0): connection not yet complete (try again later)
-	 *      negative errno code: on network-related error
-	 */
-	int test_ready();
-
-	/**
-	 * Pointer to transport-specific data returned from receiver side in the
-	 * connect response message, once connection is complete. This returns a
-	 * pointer to memory owned by this object, and is invalidated when
-	 * send_connector is destroyed.
-	 *
-	 * This function should not be called until the connection is complete
-	 * (test_ready returns CM_CONN_COMPLETE); otherwise an error will occur
-	 */
-	const std::pair<void *, size_t> get_conn_resp_msg_data();
-
-	/* Destructor, to free associated resources */
-	~nccl_ofi_cm_send_connector();
-
-private:
-	/**
-	 * Construct a new send connector
-	 *
-	 * (Note: transport should use connection_manager::connect() instead)
-	 *
-	 * @param cm: associated connection manager
-	 * @param handle: handle from listener on a remote node
-	 * @param conn_msg_data:
-	 * 	pointer to transport-provided connect message data
-	 * @param conn_msg_size:
-	 * 	size of connect message
-	 */
-	nccl_ofi_cm_send_connector(nccl_ofi_cm::manager_state &resources,
-		nccl_net_ofi_conn_handle handle,
-		const void *conn_msg_data,
-		size_t conn_msg_size);
-
-	/* Resources reference */
-	nccl_ofi_cm::manager_state &resources;
-
-	fi_addr_t dest_addr;
-
-	std::vector<uint8_t> conn_resp_msg_data;
-	nccl_ofi_cm::nccl_ofi_cm_send_conn_req *send_conn_req;
-
-	bool conn_msg_sent;
-	bool conn_msg_delivered;
-	bool conn_resp_msg_received;
-
-	uint64_t send_connector_id;
-
-	/* For constructor */
-	friend class nccl_ofi_cm::manager;
-};
-
-/**
- * Connection manager. Represents state of the connection management code.
+ * @brief	One connection in setup, on either side
  *
- * Intent is for client code to store and initialize a connection manager per
- * (transport-specific) domain.
- *
- * The CM code maintains a separate Libfabric endpoint and state that will be
- * shared across all connections created using this connection manager instance.
- * The created endpoint will be bound to the caller-supplied completion queue.
+ * manager::connect() creates it on the connect side. listener::accept() creates it
+ * on the accept side. The transport resets it when the connection is complete. It
+ * also resets it when it destroys the comm. The CM keeps the handshake behind it
+ * while its send is posted.
  */
-class nccl_ofi_cm::manager
+class connection : public handle<handshake>
+{
+public:
+	connection() = default;
+
+	/**
+	 * @brief	Test whether the connection is complete
+	 *
+	 * It posts the CM message when the message is not posted yet. It never blocks.
+	 *
+	 * The accept side with auto progress is complete when the RESPONSE is posted.
+	 * The accept side with manual progress is complete when the RESPONSE is complete.
+	 * The connect side is complete when two conditions hold. The CONNECT is complete.
+	 * The CM has the RESPONSE.
+	 *
+	 * @return	CM_CONN_COMPLETE (1): the connection is complete.
+	 *		CM_CONN_INCOMPLETE (0): not complete. Call again later.
+	 *		a negative error code: a Libfabric error code. The error of
+	 *		the send completion comes back here.
+	 */
+	int test_ready() noexcept;
+
+	/**
+	 * @brief	The transport data from the peer
+	 *
+	 * On the accept side, the data is valid when accept() returns this connection.
+	 * On the connect side, the data is valid when test_ready() returns
+	 * CM_CONN_COMPLETE. The memory belongs to the CM. It is valid until reset().
+	 */
+	std::span<const std::byte> peer_data() const noexcept;
+
+	/**
+	 * @brief	Set the transport data of the RESPONSE
+	 *
+	 * Only the accept side calls it. Call it once, before the first test_ready().
+	 *
+	 * @param	data: data_size bytes. data_size is the manager constructor argument.
+	 */
+	void set_response_data(std::span<const std::byte> data) noexcept;
+
+private:
+	using handle::handle;
+	friend class manager_state;
+};
+
+/**
+ * @brief	A listener. It queues the CONNECT messages that arrive for it.
+ *
+ * reset() removes the listener. dispatch() then discards a CONNECT for its id.
+ */
+class listener : public handle<listen_state>
+{
+public:
+	listener() = default;
+
+	/**
+	 * @brief	Obtain the handle associated with this listener
+	 *
+	 * The caller (transport) returns this handle to NCCL (see the handle argument of
+	 * NCCL's listen/connect APIs). NCCL delivers it out of band to the connect side.
+	 */
+	nccl_net_ofi_conn_handle get_handle() const noexcept;
+
+	/**
+	 * @brief	Accept the next queued CONNECT
+	 *
+	 * It moves a new connection into out. out stays empty when no CONNECT is queued.
+	 * It never blocks. The CONNECT stays queued when an allocation fails. So the
+	 * caller can try again.
+	 *
+	 * @param	out: receives the connection
+	 * @return	0, or a negative errno
+	 */
+	int accept(connection &out) noexcept;
+
+private:
+	using handle::handle;
+	friend class manager_state;
+};
+
+/**
+ * @brief	Connection manager. One for each transport endpoint.
+ *
+ * The CM creates its own Libfabric endpoint. It binds that endpoint to the CQ of the
+ * transport endpoint (nccl_net_ofi_ep_t::get_ofi_cq_for_cm()). Each CM send and
+ * receive has a nccl_net_ofi_context. The transport's CQ loop delivers the
+ * completions to the CM handlers through that context.
+ *
+ * The CM owns every handshake, listener and receive buffer. The transport holds only
+ * handles (connection, listener). A handle must not outlive the manager. Reset or
+ * destroy every handle before the manager.
+ */
+class manager
 {
 public:
 	/**
-	 * Initializes the CM system state. Creates an endpoint and posts
-	 * initial buffer pool
+	 * @brief	Create the CM endpoint and post the receive buffers
 	 *
-	 * @param domain:
-	 *      OFI domain object to which the CM endpoint will be bound.
-	 *      The CM will create its own endpoint, bound to the CQ provided
-	 *      via the plugin endpoint argument.
-	 *      Ops submitted through the CM code will have a context pointer to
-	 *      nccl_net_ofi_context, with appropriate completion handling
-	 *      functions
+	 * It throws std::runtime_error when it cannot create the endpoint or its address.
+	 * It also throws std::runtime_error when OFI_NCCL_CM_NUM_RX_BUFFERS is invalid. It
+	 * throws std::bad_alloc when it cannot allocate a buffer.
 	 *
-	 * @param ep:
-	 * 	plugin endpoint object holding the CQ required for CM
-	 *
-	 * @param data_size:
-	 *      size of transport-specific part of connect and connect response
-	 *      messages
+	 * @param	domain: the domain of the CM endpoint
+	 * @param	ep: the transport endpoint that owns the CQ
+	 * @param	data_size: size of the transport data in each CM message
 	 */
-	manager(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep,
-				    size_t data_size);
+	manager(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep, size_t data_size);
 
 	/**
-	 * Destructor. Finalizes CM endpoint and other state.
+	 * @brief	Close the CM endpoint and free all CM state
 	 *
-	 * Note: when the connection manager is destroyed, all associated
-	 * listeners and connectors are invalidated.
+	 * Reset or destroy every handle before the destructor runs.
 	 */
-	~manager() = default;
+	~manager();
+
+	manager(const manager &) = delete;
+	manager &operator=(const manager &) = delete;
 
 	/**
-	 * Create a new listener to accept connections
+	 * @brief	Create a listener
+	 *
+	 * @return	the new listener. It throws std::bad_alloc when the CM cannot allocate it.
 	 */
-	nccl_ofi_cm::listener* listen();
+	listener listen();
 
 	/**
-	 * Establish a new connection to the listener identified by handle
+	 * @brief	Start a connection to the listener that peer names
 	 *
-	 * Returns a connector object that can be used to query for completion
-	 * of the connection and obtain the response from the receiver/
+	 * It creates the handshake. It fills the CONNECT. The first test_ready() posts
+	 * the CONNECT.
 	 *
-	 * @param handle: handle from listener on a remote node
-	 * @param transport_connect_msg:
-	 * 	Connect message. This should point to a buffer of size
-	 * 	conn_msg_size
-	 * @param conn_msg_size
-	 * 	Size of connect message
+	 * @param	peer: the handle from the peer's listener::get_handle()
+	 * @param	data: data_size bytes of transport data for the CONNECT
+	 * @param	out: receives the connection
+	 * @return	0, or a negative errno
 	 */
-	nccl_ofi_cm_send_connector* connect(nccl_net_ofi_conn_handle handle,
-					    const void *transport_connect_msg,
-					    size_t conn_msg_size);
+	int connect(const nccl_net_ofi_conn_handle &peer, std::span<const std::byte> data,
+		    connection &out) noexcept;
 
 private:
-	nccl_ofi_cm::manager_state resources;
+	/* Private CM state (cm/internal.h). The pointer keeps the CM types out of the
+	   transport headers. */
+	std::unique_ptr<manager_state> state;
 };
 
+} /* namespace nccl_ofi_cm */
 
 #endif /* NCCL_OFI_CM_H_ */

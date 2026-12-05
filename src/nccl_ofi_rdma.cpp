@@ -2022,10 +2022,10 @@ static int init_send_comm_rails(nccl_net_ofi_rdma_send_comm *s_comm,
 static int finish_connect(nccl_net_ofi_rdma_send_comm *s_comm)
 {
 	int ret = 0;
-	auto data_pair = s_comm->connector->get_conn_resp_msg_data();
-	assert(data_pair.second == sizeof(nccl_ofi_rdma_connection_info_t));
-	auto conn_resp = static_cast<const nccl_ofi_rdma_connection_info_t *>
-		(data_pair.first);
+	auto data = s_comm->connector.peer_data();
+	assert(data.size() == sizeof(nccl_ofi_rdma_connection_info_t));
+	auto conn_resp = reinterpret_cast<const nccl_ofi_rdma_connection_info_t *>
+		(data.data());
 
 	nccl_net_ofi_rdma_ep_t *ep = NULL;
 	nccl_net_ofi_rdma_device_t *device = NULL;
@@ -3918,10 +3918,7 @@ static int recv_comm_destroy(nccl_net_ofi_rdma_recv_comm *r_comm)
 	device = ep->rdma_endpoint_get_device();
 	assert(device != NULL);
 
-	if (r_comm->receiver != nullptr) {
-		delete r_comm->receiver;
-		r_comm->receiver = nullptr;
-	}
+	r_comm->receiver.reset();
 
 	if (r_comm->send_close_req != NULL) {
 		ret = r_comm->send_close_req->free(false);
@@ -4142,11 +4139,6 @@ nccl_net_ofi_rdma_send_comm::~nccl_net_ofi_rdma_send_comm() {
 static int send_comm_destroy(nccl_net_ofi_rdma_send_comm *s_comm)
 {
 	int ret = 0;
-
-	if (s_comm->connector != nullptr) {
-		delete s_comm->connector;
-		s_comm->connector = nullptr;
-	}
 
 	/* Release request freelist */
 	delete s_comm->nccl_ofi_reqs_fl;
@@ -4533,7 +4525,6 @@ int nccl_net_ofi_rdma_recv_comm::flush(int n, void **buffers,
  */
 nccl_net_ofi_rdma_recv_comm::nccl_net_ofi_rdma_recv_comm()
 {
-	receiver = nullptr;
 	num_inflight_reqs = 0;
 	num_pending_flush_comps = 0;
 	nccl_ofi_reqs_fl = nullptr;
@@ -5069,17 +5060,18 @@ static int accept_wait_for_connection(nccl_net_ofi_rdma_ep_t *l_comm_ep,
 	ret = 0;
 
 	/* Check if a connect message is received */
-	nccl_ofi_cm_receiver *receiver = l_comm->listener->accept();
+	nccl_ofi_cm::connection receiver;
+	ret = l_comm->listener.accept(receiver);
 
 	/* Wait until connect message is received */
-	if (receiver == nullptr) {
-		return 0;
+	if (ret != 0 || !receiver) {
+		return ret;
 	}
 
-	auto data_pair = receiver->get_conn_msg_data();
-	assert(data_pair.second == sizeof(nccl_ofi_rdma_connection_info_t));
-	auto *conn_msg = static_cast<const nccl_ofi_rdma_connection_info_t *>
-			 (data_pair.first);
+	auto data = receiver.peer_data();
+	assert(data.size() == sizeof(nccl_ofi_rdma_connection_info_t));
+	auto *conn_msg = reinterpret_cast<const nccl_ofi_rdma_connection_info_t *>
+			 (data.data());
 
 	/* Number of remote rails and number of local rails match */
 	if (conn_msg->num_rails != l_comm_ep->num_rails) {
@@ -5106,8 +5098,7 @@ static int accept_wait_for_connection(nccl_net_ofi_rdma_ep_t *l_comm_ep,
 		goto exit;
 	}
 
-	r_comm->receiver = receiver;
-	receiver = nullptr;
+	r_comm->receiver = std::move(receiver);
 	l_comm->r_comm = r_comm;
 
 	ep = reinterpret_cast<nccl_net_ofi_rdma_ep_t *>(r_comm->ep.get());
@@ -5129,15 +5120,12 @@ static int accept_wait_for_connection(nccl_net_ofi_rdma_ep_t *l_comm_ep,
 	nccl_ofi_rdma_connection_info_t conn_resp_msg;
 	ep->prepare_conn_resp(r_comm, dev_id, &conn_resp_msg);
 
-	r_comm->receiver->set_conn_resp_msg_data(&conn_resp_msg, sizeof(conn_resp_msg));
+	r_comm->receiver.set_response_data(std::as_bytes(std::span(&conn_resp_msg, 1)));
 
 	*r_comm_ptr = r_comm;
 	return ret;
 
 exit:
-	if (receiver) {
-		delete receiver;
-	}
 	*r_comm_ptr = nullptr;
 	return ret;
 }
@@ -5214,7 +5202,7 @@ int nccl_net_ofi_rdma_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm)
 			goto exit;
 		}
 
-		ret = this->r_comm->receiver->test_ready();
+		ret = this->r_comm->receiver.test_ready();
 		if (ret < 0) {
 			/* Error case */
 			goto exit;
@@ -5228,9 +5216,9 @@ int nccl_net_ofi_rdma_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm)
 		/* If we make it here, receiver is ready. */
 		ret = 0;
 
-		/* Free the receiver object */
-		delete this->r_comm->receiver;
-		this->r_comm->receiver = nullptr;
+		/* Release the receiver. The CM keeps the response until its
+		 * send completes. */
+		this->r_comm->receiver.reset();
 
 		*recv_comm = this->r_comm;
 
@@ -5282,9 +5270,6 @@ int nccl_net_ofi_rdma_listen_comm::close()
 		}
 	}
 
-	delete this->listener;
-	this->listener = nullptr;
-
 	delete this;
 
 	return ret;
@@ -5331,7 +5316,7 @@ int nccl_net_ofi_rdma_ep_t::listen(nccl_net_ofi_conn_handle_t *handle,
 	/* Create CM listener */
 	l_comm->listener = this->cm->listen();
 
-	*handle = l_comm->listener->get_handle();
+	*handle = l_comm->listener.get_handle();
 
 	*listen_comm = l_comm;
 
@@ -5993,7 +5978,6 @@ nccl_net_ofi_rdma_send_comm::nccl_net_ofi_rdma_send_comm()
 	comm_active = false;
 	data_rails = {};
 	control_rails = {};
-	connector = nullptr;
 	ctrl_mailbox = nullptr;
 	ctrl_mr_handle = nullptr;
 	eager_hdr_fl = nullptr;
@@ -6376,10 +6360,9 @@ int nccl_net_ofi_rdma_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 		this->prepare_send_connect_message(s_comm->local_comm_id, s_comm->ctrl_mailbox, s_comm->ctrl_mr_handle, &conn_msg);
 
 		/* Create connector */
-		try {
-			s_comm->connector = this->cm->connect(*handle, &conn_msg, sizeof(conn_msg));
-		} catch (const std::exception &e) {
-			NCCL_OFI_WARN("CM connect failed: %s", e.what());
+		ret = this->cm->connect(*handle, std::as_bytes(std::span(&conn_msg, 1)),
+					s_comm->connector);
+		if (OFI_UNLIKELY(ret != 0)) {
 			goto error;
 		}
 		comm_state->comm = s_comm;
@@ -6392,7 +6375,7 @@ int nccl_net_ofi_rdma_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 	}
 
 	/* Check if the connection is complete */
-	ret = s_comm->connector->test_ready();
+	ret = s_comm->connector.test_ready();
 	if (ret < 0) {
 		goto error;
 	} else if (ret == CM_CONN_INCOMPLETE) {
@@ -6407,8 +6390,7 @@ int nccl_net_ofi_rdma_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 		goto error;
 	}
 
-	delete s_comm->connector;
-	s_comm->connector = nullptr;
+	s_comm->connector.reset();
 
 	++num_open_comms;
 

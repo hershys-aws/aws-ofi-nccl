@@ -633,7 +633,7 @@ public:
 	std::array<nccl_net_ofi_rdma_send_comm_rail_t, MAX_NUM_RAILS> control_rails;
 
 	/* Connect manager send connector */
-	nccl_ofi_cm_send_connector *connector;
+	nccl_ofi_cm::connection connector;
 
 	/* Pointer to the sender's control mailbox (page-aligned) */
 	nccl_net_ofi_ctrl_msg_t *ctrl_mailbox;
@@ -809,7 +809,7 @@ public:
 		REQUIRES(comm_ep.ep_lock);
 
 	/* CM receiver for connection establishment */
-	nccl_ofi_cm_receiver *receiver;
+	nccl_ofi_cm::connection receiver;
 
 	uint64_t num_inflight_reqs;
 
@@ -1197,7 +1197,7 @@ public:
 	int close() override;
 
 	/* Associated listener from connection manager */
-	nccl_ofi_cm::listener *listener;
+	nccl_ofi_cm::listener listener;
 
 	/* Communicator created while accept routine is executed */
 	nccl_net_ofi_rdma_recv_comm *r_comm;

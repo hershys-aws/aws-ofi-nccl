@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright (c) 2025-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #ifndef NCCL_OFI_CM_TYPES_H_
@@ -9,19 +9,6 @@
 #include <type_traits>
 
 #include "nccl_ofi.h"
-
-/* Forward class declarations */
-class nccl_ofi_cm_send_connector;
-class nccl_ofi_cm_receiver;
-
-namespace nccl_ofi_cm
-{
-	class nccl_ofi_cm_req;
-	class recv_buffer;
-	class manager_state;
-	class listener;
-	class manager;
-}
 
 struct cm_ep_addr {
 	char addr[MAX_EP_ADDR];

@@ -1,7 +1,6 @@
 3rd-party/*
 include/config.h
 include/cm/nccl_ofi_cm.h
-include/cm/nccl_ofi_cm_reqs.h
 include/cm/nccl_ofi_cm_resources.h
 include/cm/nccl_ofi_cm_types.h
 include/gin/nccl_ofi_gin.h
@@ -52,7 +51,6 @@ include/tuner/nccl_ofi_tuner_model.h
 include/tuner/nccl_ofi_tuner_process_config.h
 include/tuner/nccl_ofi_tuner_region.h
 src/cm/nccl_ofi_cm.cpp
-src/cm/nccl_ofi_cm_reqs.cpp
 src/cm/nccl_ofi_cm_resources.cpp
 src/gin/nccl_ofi_gin.cpp
 src/gin/nccl_ofi_gin_allgather.cpp

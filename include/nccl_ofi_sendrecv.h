@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2024 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright (c) 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #ifndef NCCL_OFI_SENDRECV_H_
@@ -65,7 +65,7 @@ public:
 	/* Saves temporary state when creating receive communicator object */
 	save_comm_state_t state;
 
-	nccl_ofi_cm::listener *listener;
+	nccl_ofi_cm::listener listener;
 };
 
 
@@ -110,7 +110,7 @@ public:
 	fi_addr_t local_ep_addr;
 	struct fid_ep *local_ep;
 
-	nccl_ofi_cm_send_connector *connector;
+	nccl_ofi_cm::connection connector;
 };
 
 
@@ -157,7 +157,7 @@ public:
 
 	nccl_net_ofi_sendrecv_flush_buffer_t flush_buff;
 
-	nccl_ofi_cm_receiver *receiver;
+	nccl_ofi_cm::connection receiver;
 
 private:
 	int alloc_and_reg_flush_buff(nccl_net_ofi_sendrecv_domain_t *domain_arg,

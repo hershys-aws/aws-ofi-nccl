@@ -1079,11 +1079,6 @@ int nccl_net_ofi_sendrecv_recv_comm::close()
 
 	delete this->nccl_ofi_reqs_fl;
 
-	if (this->receiver) {
-		delete this->receiver;
-		this->receiver = nullptr;
-	}
-
 	delete this;
 
  exit:
@@ -1463,7 +1458,7 @@ int nccl_net_ofi_sendrecv_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm
 		return ret;
 	}
 
-	nccl_ofi_cm_receiver *receiver = nullptr;
+	nccl_ofi_cm::connection receiver;
 
 	const nccl_ofi_connection_info_t *conn_msg = nullptr;
 	nccl_ofi_connection_info_t conn_resp_msg = { };
@@ -1491,18 +1486,17 @@ int nccl_net_ofi_sendrecv_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm
 		}
 
 		/* Check for pending receivers */
-		receiver = this->listener->accept();
+		ret = this->listener.accept(receiver);
 
-		if (receiver == nullptr) {
-			/* No pending connections */
-			return 0;
+		if (ret != 0 || !receiver) {
+			return ret;
 		}
 
 		{
-			auto data_pair = receiver->get_conn_msg_data();
-			assert(data_pair.second == sizeof(nccl_ofi_connection_info_t));
-			conn_msg = static_cast<const nccl_ofi_connection_info_t *>
-				(data_pair.first);
+			auto data = receiver.peer_data();
+			assert(data.size() == sizeof(nccl_ofi_connection_info_t));
+			conn_msg = reinterpret_cast<const nccl_ofi_connection_info_t *>
+				(data.data());
 		}
 
 		/* Prepare receive communicator object for the received peer connection */
@@ -1524,13 +1518,12 @@ int nccl_net_ofi_sendrecv_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm
 
 		comm_state->comm = r_comm;
 
-		r_comm->receiver = receiver;
-		receiver = nullptr;
+		r_comm->receiver = std::move(receiver);
 
 		/* Prepare connect response message */
 		conn_resp_msg = sendrecv_prepare_conn_resp_msg(r_comm);
 
-		r_comm->receiver->set_conn_resp_msg_data(&conn_resp_msg, sizeof(conn_resp_msg));
+		r_comm->receiver.set_response_data(std::as_bytes(std::span(&conn_resp_msg, 1)));
 
 		comm_state->stage = COMM_CONN_RESP_REQ_PENDING;
 
@@ -1546,7 +1539,7 @@ int nccl_net_ofi_sendrecv_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm
 			return ret;
 		}
 
-		ret = r_comm->receiver->test_ready();
+		ret = r_comm->receiver.test_ready();
 		if (ret < 0) {
 			/* Error case */
 			return ret;
@@ -1557,9 +1550,9 @@ int nccl_net_ofi_sendrecv_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm
 		/* If we make it here, receiver is ready. */
 		ret = 0;
 
-		/* Free the receiver object */
-		delete r_comm->receiver;
-		r_comm->receiver = nullptr;
+		/* Release the receiver. The CM keeps the response until its
+		 * send completes. */
+		r_comm->receiver.reset();
 
 		comm_state->stage = COMM_CONNECTED;
 		break;
@@ -1583,10 +1576,7 @@ int nccl_net_ofi_sendrecv_listen_comm::close()
 {
 	int ret = 0;
 
-	if (this->listener) {
-		delete this->listener;
-		this->listener = nullptr;
-	}
+	this->listener.reset();
 
 	/* Retrieve and validate endpoint */
 	nccl_net_ofi_ep_t *endpoint = this->ep.get();
@@ -1690,7 +1680,7 @@ int nccl_net_ofi_sendrecv_ep_t::listen(nccl_net_ofi_conn_handle_t *handle,
 	l_comm->listener = this->cm->listen();
 
 	/* Build handle */
-	*handle = l_comm->listener->get_handle();
+	*handle = l_comm->listener.get_handle();
 
 	*listen_comm = l_comm;
 	return 0;
@@ -1834,11 +1824,6 @@ int nccl_net_ofi_sendrecv_send_comm::close()
 
 	delete this->nccl_ofi_reqs_fl;
 
-	if (this->connector) {
-		delete this->connector;
-		this->connector = nullptr;
-	}
-
 	delete this;
 
 	return ret;
@@ -1895,7 +1880,6 @@ int nccl_net_ofi_sendrecv_send_comm::create(nccl_net_ofi_conn_handle_t *handle,
 	ret_s_comm->local_ep = ep_arg->ofi_ep.get();
 
 	ret_s_comm->remote_ep = 0; /* Populate later from connect response */
-	ret_s_comm->connector = nullptr;
 
 	conn_info->ep_namelen = sizeof(conn_info->ep_name);
 
@@ -1994,7 +1978,12 @@ int nccl_net_ofi_sendrecv_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 			return ret;
 		}
 
-		s_comm->connector = this->cm->connect(*handle, &conn_info, sizeof(conn_info));
+		ret = this->cm->connect(*handle, std::as_bytes(std::span(&conn_info, 1)),
+					s_comm->connector);
+		if (OFI_UNLIKELY(ret != 0)) {
+			delete s_comm;
+			return ret;
+		}
 	}
 
 	/* Progress our engine to get completions */
@@ -2005,7 +1994,7 @@ int nccl_net_ofi_sendrecv_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 	}
 
 	/* Test for completed connection */
-	ret = s_comm->connector->test_ready();
+	ret = s_comm->connector.test_ready();
 	if (ret < 0) {
 		/* Error */
 		delete s_comm;
@@ -2019,16 +2008,18 @@ int nccl_net_ofi_sendrecv_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 	ret = 0;
 
 	/* Populate info from connect response message */
-	auto data_pair = s_comm->connector->get_conn_resp_msg_data();
-	assert(data_pair.second == sizeof(nccl_ofi_connection_info_t));
-	auto conn_resp_msg = static_cast<const nccl_ofi_connection_info_t *>
-		(data_pair.first);
+	auto data = s_comm->connector.peer_data();
+	assert(data.size() == sizeof(nccl_ofi_connection_info_t));
+	auto conn_resp_msg = reinterpret_cast<const nccl_ofi_connection_info_t *>
+		(data.data());
 
 	ret = s_comm->process_conn_resp(this, *conn_resp_msg);
 	if (ret != 0) {
 		delete s_comm;
 		return ret;
 	}
+
+	s_comm->connector.reset();
 
 	comm_state->stage = COMM_CONNECTED;
 
@@ -2102,7 +2093,7 @@ nccl_net_ofi_sendrecv_ep_t::nccl_net_ofi_sendrecv_ep_t(
 	this->ofi_ep = std::move(ep_result.resource);
 
 	this->cm = new nccl_ofi_cm::manager(*domain_arg, *this,
-						   sizeof(nccl_ofi_connection_info_t));
+					    sizeof(nccl_ofi_connection_info_t));
 }
 
 

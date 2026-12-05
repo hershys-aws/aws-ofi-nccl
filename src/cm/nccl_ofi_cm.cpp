@@ -1,275 +1,438 @@
 /*
- * Copyright (c) 2025 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright (c) 2025-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 #include "config.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cstring>
 #include <stdexcept>
 
 #include "nccl_ofi.h"
-#include "nccl_ofi_ofiutils.h"
 #include "nccl_ofi_log.h"
+#include "nccl_ofi_param.h"
+#include "nccl_ofi_platform.h"
 
-#include "cm/nccl_ofi_cm.h"
+#include "cm/internal.h"
 
-nccl_ofi_cm::manager::manager
-	(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep, size_t data_size) :
-	resources(domain, ep, data_size)
+namespace nccl_ofi_cm {
+
+/* ---- Handles. Each holds a pointer to an object that manager_state owns. ---- */
+
+template <typename T>
+void handle<T>::reset() noexcept
+{
+	if (p == nullptr) {
+		return;
+	}
+	p->state.release(*p);
+	p = nullptr;
+}
+
+template class handle<handshake>;
+template class handle<listen_state>;
+
+int connection::test_ready() noexcept
+{
+	assert(p);
+	return p->state.test_ready(*p);
+}
+
+std::span<const std::byte> connection::peer_data() const noexcept
+{
+	assert(p);
+	return p->peer_data;
+}
+
+void connection::set_response_data(std::span<const std::byte> data) noexcept
+{
+	assert(p);
+	p->state.set_response_data(*p, data);
+}
+
+nccl_net_ofi_conn_handle listener::get_handle() const noexcept
+{
+	assert(p);
+	return p->state.get_handle(*p);
+}
+
+int listener::accept(connection &out) noexcept
+{
+	assert(p);
+	try {
+		return p->state.accept(*p, out);
+	} catch (const std::bad_alloc &) {
+		return -ENOMEM;
+	} catch (const std::exception &e) {
+		NCCL_OFI_WARN("CM accept failed: %s", e.what());
+		return -EINVAL;
+	}
+}
+
+/* ---- Manager. Owns manager_state. connect() does not throw. ---- */
+
+manager::manager(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep, size_t data_size)
+	: state(std::make_unique<manager_state>(domain, ep, data_size))
 {
 }
 
+manager::~manager() = default;
 
-nccl_ofi_cm_send_connector* nccl_ofi_cm::manager::connect
-	(nccl_net_ofi_conn_handle handle,
-	 const void *transport_connect_msg,
-	 size_t conn_msg_size)
+listener manager::listen()
 {
-	std::lock_guard lock(resources.lock);
-	return new nccl_ofi_cm_send_connector(resources, handle,
-					      transport_connect_msg, conn_msg_size);
+	return state->listen();
 }
 
-nccl_ofi_cm::listener::listener(nccl_ofi_cm::manager_state &_resources) :
-	resources(_resources),
-	listener_id(resources.get_next_connector_id())
+int manager::connect(const nccl_net_ofi_conn_handle &peer, std::span<const std::byte> data,
+		     connection &out) noexcept
 {
-	auto result = resources.callback_map.emplace
-		      (listener_id, [&](nccl_ofi_cm_conn_msg &conn_msg) {
-		ready_receiver_queue.push_back(new nccl_ofi_cm_receiver(resources, conn_msg));
-	});
-	if (result.second == false) {
-		NCCL_OFI_WARN("Attempt to insert duplicate id");
-		throw std::runtime_error("duplicate id insert");
+	try {
+		return state->connect(peer, data, out);
+	} catch (const std::bad_alloc &) {
+		return -ENOMEM;
+	} catch (const std::exception &e) {
+		NCCL_OFI_WARN("CM connect failed: %s", e.what());
+		return -EINVAL;
+	}
+}
+
+/* ---- manager_state: constructor and destructor ---- */
+
+manager_state::manager_state(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &transport_ep,
+			     size_t data_size_arg)
+	: ep(domain, transport_ep),
+	  data_size(data_size_arg),
+	  buff_mgr(ep, msg_size()),
+	  next_id(0)
+{
+	ep_addr.addr_len = MAX_EP_ADDR;
+	if (ep.get_ep_address(ep_addr.addr, ep_addr.addr_len) != 0) {
+		throw std::runtime_error("Failed to get CM endpoint address");
 	}
 
-	/* Populate handle */
-	memset(&handle, 0, sizeof(handle));
-
-	size_t addr_len = MAX_EP_ADDR;
-	int ret = resources.ep.get_ep_address(handle.ep_name, addr_len);
-	if (ret != 0) {
-		throw std::runtime_error("Failed to get EP address");
+	const size_t num_rx_buffers = ofi_nccl_cm_num_rx_buffers();
+	if (num_rx_buffers < 1) {
+		NCCL_OFI_WARN("Invalid value for OFI_NCCL_CM_NUM_RX_BUFFERS: %zu", num_rx_buffers);
+		throw std::runtime_error("Invalid value for OFI_NCCL_CM_NUM_RX_BUFFERS");
 	}
 
-	handle.comm_id = listener_id;
+	std::lock_guard guard(lock);
+	for (size_t i = 0; i < num_rx_buffers; ++i) {
+		post_recv(recv_buffers.emplace_back(*this, buff_mgr.allocate_conn_msg()));
+	}
 }
 
-nccl_ofi_cm::listener::~listener()
+manager_state::~manager_state()
 {
-	std::lock_guard lock(resources.lock);
-
-	[[maybe_unused]] size_t n_removed =
-		resources.callback_map.erase(listener_id);
-	assert(n_removed == 1);
+	/* Libfabric imposes two key cleanup constraints:
+	 *
+	 * 1. Memory registrations (MRs) associated with an endpoint must be closed
+	 *    before the endpoint itself.
+	 *
+	 * 2. Memory buffers used with Libfabric transmission interfaces must not be
+	 *    released, deregistered, or reused until either a completion event is
+	 *    received or fi_close() on the endpoint returns. For receive buffers,
+	 *    this typically requires cancellation support, which not all providers
+	 *    implement.
+	 *
+	 * For non-FI_MR_ENDPOINT providers:
+	 *   We close the endpoint here before buffer cleanup. The first constraint
+	 *   does not apply (MRs are not bound to the endpoint), and closing the
+	 *   endpoint satisfies the second constraint.
+	 *
+	 * For FI_MR_ENDPOINT providers:
+	 *   We skip closing the endpoint here, as there are MRs still associated
+	 *   with this endpoint. The remaining cleanup code is not entirely correct,
+	 *   as the MR cleanup that happens as part of buffer class destruction only
+	 *   obeys the first rule, and not the second. To properly support
+	 *   FI_MR_ENDPOINT, the buffers also need to be cancelled, but this code
+	 *   appears to work with CXI, so is a reasonable first step.
+	 */
+	if (!endpoint_mr) {
+		ep.close_ofi_ep();
+	}
 }
 
+/* ---- Operations the transport starts. Each takes lock, except get_handle(). ---- */
 
-nccl_ofi_cm_receiver *nccl_ofi_cm::listener::accept()
+listener manager_state::listen()
 {
-	std::lock_guard lock(resources.lock);
-	int ret = resources.pending_reqs_queue.process_pending_reqs();
-	if (ret != 0) {
-		throw new std::runtime_error("Failed to process pending reqs");
+	std::lock_guard guard(lock);
+	uint64_t id = next_id++;
+	auto [it, inserted] = listeners.try_emplace(id, *this, id);
+	assert(inserted);
+	return listener(&it->second);
+}
+
+nccl_net_ofi_conn_handle manager_state::get_handle(const listen_state &ls)
+{
+	nccl_net_ofi_conn_handle handle = {};
+	memcpy(handle.ep_name, ep_addr.addr, ep_addr.addr_len);
+	handle.comm_id = ls.id;
+	return handle;
+}
+
+int manager_state::connect(const nccl_net_ofi_conn_handle &peer,
+			   std::span<const std::byte> data, connection &out)
+{
+	assert(data.size() == data_size);
+
+	std::lock_guard guard(lock);
+	handshake &hs = new_handshake(false, ep.av_insert_address(peer.ep_name));
+
+	nccl_ofi_cm_conn_msg &msg = hs.msg_body();
+	msg.type = nccl_ofi_cm_conn_msg::SEND_CONN_MSG;
+	msg.local_id = hs.id;
+	msg.remote_id = peer.comm_id;
+	msg.conn_ep_name = ep_addr;
+	std::ranges::copy(data, static_cast<std::byte *>(msg.get_transport_data()));
+
+	out = connection(&hs);
+	return 0;
+}
+
+int manager_state::accept(listen_state &ls, connection &out)
+{
+	std::lock_guard guard(lock);
+	retry_recvs();
+
+	if (ls.queue.empty()) {
+		return 0;
 	}
 
-	if (ready_receiver_queue.empty()) {
-		return nullptr;
+	/* The CONNECT stays queued until its handshake exists, so an allocation
+	   failure loses nothing. */
+	pending_connect &conn = ls.queue.front();
+	handshake &hs = new_handshake(true, conn.peer_addr);
+	hs.peer_data = std::move(conn.peer_data);
+
+	nccl_ofi_cm_conn_msg &msg = hs.msg_body();
+	msg.type = nccl_ofi_cm_conn_msg::SEND_CONN_RESP_MSG;
+	msg.local_id = hs.id;
+	msg.remote_id = conn.peer_id;
+	msg.conn_ep_name = ep_addr;
+	ls.queue.pop_front();
+
+	out = connection(&hs);
+	return 0;
+}
+
+void manager_state::set_response_data(handshake &hs, std::span<const std::byte> data)
+{
+	assert(hs.acceptor);
+	assert(data.size() == data_size);
+
+	std::lock_guard guard(lock);
+	std::ranges::copy(data, static_cast<std::byte *>(hs.msg_body().get_transport_data()));
+}
+
+int manager_state::test_ready(handshake &hs)
+{
+	std::lock_guard guard(lock);
+	retry_recvs();
+
+	if (hs.error != 0) {
+		return hs.error;
 	}
 
-	nccl_ofi_cm_receiver *receiver = ready_receiver_queue.front();
-	ready_receiver_queue.pop_front();
-
-	return receiver;
-}
-
-
-nccl_ofi_cm_receiver::nccl_ofi_cm_receiver(nccl_ofi_cm::manager_state &_resources,
-					   const nccl_ofi_cm_conn_msg &conn_msg) :
-	resources(_resources),
-	dest_addr(0),
-	sender_id(conn_msg.local_id),
-	user_conn_msg_data(resources.get_conn_msg_data_size()),
-	conn_resp_req(nullptr),
-	conn_resp_msg_sent(false),
-	conn_resp_msg_delivered(false)
-{
-	dest_addr = resources.ep.av_insert_address(conn_msg.conn_ep_name.addr);
-	const void *conn_msg_user_data = conn_msg.get_transport_data();
-	memcpy(user_conn_msg_data.data(), conn_msg_user_data, resources.get_conn_msg_data_size());
-}
-
-
-void nccl_ofi_cm_receiver::set_conn_resp_msg_data(const void *data, size_t size)
-{
-	std::lock_guard lock(resources.lock);
-	/* Create the conn response message */
-	conn_resp_req = new nccl_ofi_cm::nccl_ofi_cm_send_conn_resp_req(resources, dest_addr,
-		[&] {
-		conn_resp_msg_delivered = true;
-		/* conn_resp_req will delete itself, so unset the pointer */
-		conn_resp_req = nullptr;
-	});
-
-	nccl_ofi_cm_conn_msg &conn_resp_msg = conn_resp_req->get_conn_resp_msg();
-
-	/* Populate conn response message */
-	conn_resp_msg.type = nccl_ofi_cm_conn_msg::SEND_CONN_RESP_MSG;
-	conn_resp_msg.local_id = 0; /* Not used */
-	conn_resp_msg.remote_id = sender_id;
-
-	conn_resp_msg.conn_ep_name.addr_len = MAX_EP_ADDR;
-
-	resources.ep.get_ep_address(conn_resp_msg.conn_ep_name.addr, conn_resp_msg.conn_ep_name.addr_len);
-
-	/* Copy user data after conn resp msg */
-	assert(size == resources.get_conn_msg_data_size());
-	memcpy(conn_resp_msg.get_transport_data(), data, size);
-}
-
-
-int nccl_ofi_cm_receiver::test_ready()
-{
-	std::lock_guard lock(resources.lock);
-	int ret = 0;
-
-	if (!conn_resp_msg_sent) {
-
-		if (conn_resp_req == nullptr) {
-			NCCL_OFI_WARN("Conn response request is not initialized. Call set_conn_resp_msg_data() first.");
-			return -EINVAL;
-		}
-
-		ret = conn_resp_req->progress();
+	if (hs.send == send_state::unsent) {
+		auto mr_handle = static_cast<endpoint::mr_handle_t *>(hs.msg->mr_handle);
+		int ret = ep.send(hs.msg_body(), msg_size(), *mr_handle, hs.peer_addr, hs);
 		if (ret == -FI_EAGAIN) {
-			/* We shouldn't add this request to the pending queue,
-			   due to the multi-recv requirement that the connect
-			   response message is only sent in the accept path. So,
-			   simply try again on the next call to test_ready */
-			ret = 0;
-			return ret;
+			/* There is no retry queue. Shared-comm mode requires that the
+			   RESPONSE is posted only from the transport's accept() path.
+			   test_ready() is that path. NCCL calls connect() or accept() again
+			   until it gets a comm, so the next test_ready() tries again. */
+			return CM_CONN_INCOMPLETE;
 		} else if (ret != 0) {
 			return ret;
 		}
-		conn_resp_msg_sent = true;
+		hs.send = send_state::posted;
 	}
 
-	ret = resources.pending_reqs_queue.process_pending_reqs();
-	if (ret != 0) {
-		return ret;
-	}
+	bool ready;
+	if (hs.acceptor) {
+		/* The ready rule of the accept side depends on data_progress_auto.
 
-	ret = conn_resp_msg_delivered ? CM_CONN_COMPLETE : CM_CONN_INCOMPLETE;
-	return ret;
+		   NCCL in shared-comm mode starts several connections in parallel. It uses
+		   the first comms that connect. For this to work, accept() must return a
+		   comm as soon as the plugin has posted the RESPONSE. It must not wait for
+		   the completion of the RESPONSE.
+
+		   With auto progress, the provider completes the posted RESPONSE without a
+		   CQ poll from the plugin. So the CM reports ready when the RESPONSE is
+		   posted. The CM keeps the handshake until the completion arrives
+		   (release_if_unused).
+
+		   Without auto progress, the CM reports ready only when the RESPONSE
+		   completes, so accept() returns NULL until then. In shared-comm mode this
+		   pairs the wrong comms. Then NCCL deadlocks. So shared-comm mode needs auto
+		   progress. */
+		ready = data_progress_auto || hs.send == send_state::complete;
+	} else {
+		ready = hs.send == send_state::complete && hs.response_received;
+	}
+	return ready ? CM_CONN_COMPLETE : CM_CONN_INCOMPLETE;
 }
 
-
-nccl_ofi_cm_send_connector::nccl_ofi_cm_send_connector(nccl_ofi_cm::manager_state &_resources,
-						       nccl_net_ofi_conn_handle handle,
-						       const void *transport_connect_msg,
-						       size_t conn_msg_size) :
-	resources(_resources),
-	dest_addr(0),
-	conn_resp_msg_data(),
-	send_conn_req(nullptr),
-	conn_msg_sent(false),
-	conn_msg_delivered(false),
-	conn_resp_msg_received(false),
-	send_connector_id(resources.get_next_connector_id())
+void manager_state::release(handshake &hs)
 {
-	auto result = resources.callback_map.emplace(send_connector_id,
-				       [&](nccl_ofi_cm_conn_msg &conn_resp_msg) {
-		/* Copy transport data to this object's storage */
-		size_t data_size = resources.get_conn_msg_data_size();
-		conn_resp_msg_data.resize(data_size);
+	std::lock_guard guard(lock);
+	hs.held = false;
+	release_if_unused(hs);
+}
 
-		const void *arg_data = conn_resp_msg.get_transport_data();
-		memcpy(conn_resp_msg_data.data(), arg_data, data_size);
-		conn_resp_msg_received = true;
-	});
+void manager_state::release(listen_state &ls)
+{
+	/* Queued CONNECT messages hold no buffers. dispatch() drops a later
+	   CONNECT, because it finds no listener. */
+	std::lock_guard guard(lock);
+	listeners.erase(ls.id);
+}
 
-	if (result.second == false) {
-		NCCL_OFI_WARN("Attempt to insert duplicate id");
-		throw std::runtime_error("duplicate id insert");
+/* ---- Handshake lifetime. Callers hold lock. ---- */
+
+handshake &manager_state::new_handshake(bool acceptor, fi_addr_t peer_addr)
+{
+	uint64_t id = next_id++;
+	auto [it, inserted] = handshakes.try_emplace(id, *this, id, acceptor, peer_addr,
+						     buff_mgr.allocate_conn_msg());
+	assert(inserted);
+	return it->second;
+}
+
+void manager_state::release_if_unused(handshake &hs)
+{
+	/* While the send is posted, Libfabric can still read hs.msg */
+	if (!hs.held && hs.send != send_state::posted) {
+		handshakes.erase(hs.id);
 	}
+}
 
-	dest_addr = resources.ep.av_insert_address(handle.ep_name);
+/* ---- CQ handlers. Run under ep_lock, then take lock. ---- */
 
-	send_conn_req = new nccl_ofi_cm::nccl_ofi_cm_send_conn_req(
-		resources, dest_addr, [&] {
-			conn_msg_delivered = true;
-			/* send_conn_req will delete itself, so unset the pointer */
-			send_conn_req = nullptr;
+int handshake::handle_cq_entry(nccl_net_ofi_ep_t &, struct fi_cq_entry *, uint16_t)
+{
+	/* on_send_done() can free this object. Do not touch it after. */
+	state.on_send_done(*this, 0);
+	return 0;
+}
+
+int handshake::handle_error_entry(nccl_net_ofi_ep_t &, struct fid_cq *cq,
+				  struct fi_cq_err_entry *err_entry, uint16_t)
+{
+	PlatformManager::get_global().get_platform().log_cq_error(this, cq, err_entry, "cm");
+	/* err_entry->err is a Libfabric error code. Codes below FI_ERRNO_OFFSET are errno
+	   values. Codes above it are Libfabric-specific. nccl_net_ofi_retval_translate()
+	   handles both, so pass -err up as is. Special handling of prov_errno belongs
+	   here. test_ready() returns the error while a handle holds the handshake.
+	   on_send_done() can free this object. Do not touch it after. */
+	state.on_send_done(*this, -static_cast<int>(err_entry->err));
+	return 0;
+}
+
+void manager_state::on_send_done(handshake &hs, int err)
+{
+	std::lock_guard guard(lock);
+	hs.send = send_state::complete;
+	if (err != 0) {
+		hs.error = err;
+	}
+	release_if_unused(hs);
+}
+
+int recv_buffer::handle_cq_entry(nccl_net_ofi_ep_t &, struct fi_cq_entry *, uint16_t)
+{
+	state.on_recv(*this);
+	return 0;
+}
+
+int recv_buffer::handle_error_entry(nccl_net_ofi_ep_t &, struct fid_cq *cq,
+				    struct fi_cq_err_entry *err_entry, uint16_t)
+{
+	/* Do not log FI_ECANCELED. The EFA provider before Libfabric 1.22 reports a
+	   cancel for each posted receive when the endpoint closes. These are harmless.
+	   Libfabric 1.22 and later do not report them. The plugin never calls
+	   fi_cancel(), so no other cancel can come. */
+	if (err_entry->err != FI_ECANCELED) {
+		PlatformManager::get_global().get_platform().log_cq_error(this, cq, err_entry,
+									  "cm");
+	}
+	state.on_recv_error(*this);
+	return 0;
+}
+
+void manager_state::on_recv(recv_buffer &buf)
+{
+	std::lock_guard guard(lock);
+	buf.posted = false;
+	try {
+		dispatch(*static_cast<const nccl_ofi_cm_conn_msg *>(buf.msg->ptr));
+	} catch (const std::exception &e) {
+		NCCL_OFI_WARN("CM: dropped a message: %s", e.what());
+	}
+	post_recv(buf);
+}
+
+void manager_state::on_recv_error(recv_buffer &buf)
+{
+	std::lock_guard guard(lock);
+	buf.posted = false;
+	post_recv(buf);
+}
+
+/* ---- Receive buffers and dispatch. Callers hold lock. ---- */
+
+void manager_state::dispatch(const nccl_ofi_cm_conn_msg &msg)
+{
+	auto data = std::span(static_cast<const std::byte *>(msg.get_transport_data()), data_size);
+
+	if (msg.type == nccl_ofi_cm_conn_msg::SEND_CONN_MSG) {
+		auto it = listeners.find(msg.remote_id);
+		if (it == listeners.end()) {
+			NCCL_OFI_WARN("CM: dropped a connect message for unknown listener %lu",
+				      msg.remote_id);
+			return;
 		}
-	);
+		it->second.queue.push_back({
+			.peer_addr = ep.av_insert_address(msg.conn_ep_name.addr),
+			.peer_id = msg.local_id,
+			.peer_data = {data.begin(), data.end()},
+		});
+		return;
+	}
 
-	nccl_ofi_cm_conn_msg &conn_msg = send_conn_req->get_conn_msg();
-
-	/* Populate conn message */
-	conn_msg.type = nccl_ofi_cm_conn_msg::SEND_CONN_MSG;
-	conn_msg.local_id = send_connector_id;
-	conn_msg.remote_id = handle.comm_id;
-
-	conn_msg.conn_ep_name.addr_len = MAX_EP_ADDR;
-
-	resources.ep.get_ep_address(conn_msg.conn_ep_name.addr, conn_msg.conn_ep_name.addr_len);
-
-	/* Copy user data after conn resp msg */
-	assert(conn_msg_size == resources.get_conn_msg_data_size());
-	memcpy(conn_msg.get_transport_data(), transport_connect_msg, conn_msg_size);
+	/* Accept a RESPONSE only for a connect side that still waits for one. The CM
+	   never reuses an id, so a late RESPONSE cannot reach another connection. */
+	auto it = handshakes.find(msg.remote_id);
+	if (it == handshakes.end() || it->second.acceptor ||
+	    it->second.send == send_state::unsent || it->second.response_received) {
+		NCCL_OFI_WARN("CM: dropped a connect response for unknown id %lu",
+			      msg.remote_id);
+		return;
+	}
+	it->second.peer_data.assign(data.begin(), data.end());
+	it->second.response_received = true;
 }
 
-nccl_ofi_cm_send_connector::~nccl_ofi_cm_send_connector()
+void manager_state::post_recv(recv_buffer &buf)
 {
-	std::lock_guard lock(resources.lock);
+	auto conn_msg = static_cast<nccl_ofi_cm_conn_msg *>(buf.msg->ptr);
+	auto mr_handle = static_cast<endpoint::mr_handle_t *>(buf.msg->mr_handle);
+	memset(conn_msg, 0, msg_size());
 
-	[[maybe_unused]] size_t n_removed =
-		resources.callback_map.erase(send_connector_id);
-	assert(n_removed == 1);
+	/* endpoint::recv() logs errors other than -FI_EAGAIN. The next accept()
+	   or test_ready() tries again. */
+	buf.posted = ep.recv(*conn_msg, msg_size(), *mr_handle, buf) == 0;
 }
 
-
-int nccl_ofi_cm_send_connector::test_ready()
+void manager_state::retry_recvs()
 {
-	std::lock_guard lock(resources.lock);
-	int ret = 0;
-
-	if (!conn_msg_sent) {
-		assert(send_conn_req);
-		ret = send_conn_req->progress();
-		if (ret == -FI_EAGAIN) {
-			resources.pending_reqs_queue.add_req(*send_conn_req);
-			ret = 0;
-		} else if (ret != 0) {
-			return ret;
+	for (recv_buffer &buf : recv_buffers) {
+		if (!buf.posted) {
+			post_recv(buf);
 		}
-		conn_msg_sent = true;
 	}
-
-	ret = resources.pending_reqs_queue.process_pending_reqs();
-	if (ret != 0) {
-		return ret;
-	}
-
-	ret = (conn_msg_delivered && conn_resp_msg_received) ? CM_CONN_COMPLETE :
-		CM_CONN_INCOMPLETE;
-
-	return ret;
 }
 
-
-const std::pair<void *, size_t> nccl_ofi_cm_send_connector::get_conn_resp_msg_data()
-{
-	std::lock_guard lock(resources.lock);
-	if (!conn_resp_msg_received) {
-		NCCL_OFI_WARN("Called get_conn_resp_msg on send_connector before connection complete");
-		return {nullptr, 0};
-	}
-
-	return {conn_resp_msg_data.data(), conn_resp_msg_data.size()};
-}
-
-
-nccl_ofi_cm::listener* nccl_ofi_cm::manager::listen()
-{
-	std::lock_guard lock(resources.lock);
-	return new nccl_ofi_cm::listener(resources);
-}
+} /* namespace nccl_ofi_cm */
